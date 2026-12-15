@@ -15,8 +15,8 @@ runs the round-1 solver (`v2`) on it, then shows its advice and the chance of cl
 | Key | Action |
 |---|---|
 | `ctrl+opt+S` | Screenshot, read the game, show a new pick (press again for a fresh read) |
-| `ctrl+opt+H` | Hide the overlay (and stop a solve in progress) |
-| `ctrl+opt+Q` | Quit the app |
+| `ctrl+opt+Q` | Hide the overlay (and stop a solve in progress); the app keeps running |
+| `ctrl+opt+shift+Q` | Quit the app (or Quit from the Dock icon) |
 
 Right-click the Dock icon for Scan, Hide, "Show last capture" and Quit.
 
@@ -54,7 +54,7 @@ certificate: Keychain Access → My Certificates → "BalatroOverlay Local Signi
 Options (run the binary directly to pass them):
 
 ```bash
-overlay/BalatroOverlay.app/Contents/MacOS/BalatroOverlay --scan-key ctrl+opt+s --hide-key ctrl+opt+h --quit-key ctrl+opt+q
+overlay/BalatroOverlay.app/Contents/MacOS/BalatroOverlay --scan-key ctrl+opt+s --hide-key ctrl+opt+q --quit-key ctrl+opt+shift+q
 ```
 
 Keys are written like `cmd+shift+f8`, `ctrl+opt+space`, `f9`. Other options:
@@ -91,7 +91,7 @@ install at runtime (nothing is bundled).
 | Hand | Each card's grey left border is found as a long tilted line; the card's top-left corner is straightened and matched against all 52 card sprites (normal and high-contrast). Left to right. |
 | Hand size | The `8/8` label under the hand (Vision OCR). |
 | Discards, hands | The numbers under "Discards" and "Hands" (Vision OCR). |
-| Remaining cards | **Hover the deck when you press the key**: the View Deck table is read cell by cell. Without it, if nothing has been drawn beyond the opening hand (`44/52` + hand = 52), the pile is the full deck minus the hand; otherwise it is reported as unknown. |
+| Remaining cards | **Hover the deck when you press the key**: the View Deck table is read cell by cell. Without it, if nothing has been drawn beyond the opening hand (`44/52` + hand = 52), the pile is the full deck minus the hand; otherwise it is carried over from the previous scan when the screenshots show that nothing changed, or that exactly one discard was made and it was the advised one (kept cards still in hand, counter down by the cards drawn); failing all that it is reported as unknown. |
 | Overlay position | The `0/2` consumables counter (Vision OCR); the font is the game's `m6x11plus.ttf`, sized to match. |
 
 The last screenshot and what was read from it (with warnings and debug lines) are saved to

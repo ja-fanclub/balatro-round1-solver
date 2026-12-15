@@ -1,15 +1,15 @@
 import AppKit
 
 // BalatroOverlay
-//   BalatroOverlay [--scan-key ctrl+opt+s] [--hide-key ctrl+opt+h] [--quit-key ctrl+opt+q]
+//   BalatroOverlay [--scan-key ctrl+opt+s] [--hide-key ctrl+opt+q] [--quit-key ctrl+opt+shift+q]
 //                  [--budget 5] [--solver-dir <repo>] [--random] [--game-dir <Balatro.love dir>] [--no-dock]
 //   BalatroOverlay parse <screenshot.png>               prints what the parser reads and the advice, as JSON
 //   BalatroOverlay preview <screenshot.png> <out.png>   same, plus the overlay drawn onto the screenshot
 
 struct Options {
     var scanKey = "ctrl+opt+s"
-    var hideKey = "ctrl+opt+h"
-    var quitKey = "ctrl+opt+q"
+    var hideKey = "ctrl+opt+q"
+    var quitKey = "ctrl+opt+shift+q"
     var budget = 5.0
     var solverDir: String?
     var random = false
@@ -81,6 +81,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var parser: Parser!
     let solver: Solver
     var generation = 0
+    /// The last scan whose draw pile was known, and the advice given for it (see Carry).
+    var lastKnown: (state: GameState, advice: Advice?)?
     let work = DispatchQueue(label: "balatro-overlay.parse", qos: .userInitiated)
 
     init(opts: Options) {
@@ -166,16 +168,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             guard gen == self.generation else { return }
             if !self.overlay.hasPlacement { self.overlay.showThinking(Placement.guess(for: shot)) }
-            let parser = self.parser!, solver = self.solver
+            let parser = self.parser!, solver = self.solver, prev = self.lastKnown
             self.work.async {
                 let img = RGBAImage(cgImage: shot.image)
                 let t0 = Date()
-                let res = parser.parse(img)
+                var res = parser.parse(img)
+                if Carry.apply(prev: prev?.state, advice: prev?.advice, to: &res.state) {
+                    res.state.warnings.removeAll { $0.hasPrefix("remaining cards unknown") }
+                }
                 let tParse = Date().timeIntervalSince(t0)
                 let advice = res.state.hand.isEmpty ? nil : solver.advise(res.state)
                 let dt = Date().timeIntervalSince(t0)
                 Task { @MainActor in
                     guard gen == self.generation else { return }
+                    if res.state.remaining != nil { self.lastKnown = (res.state, advice) }
                     let place = res.consumableAnchor.map { Placement(pixelRect: $0, shot: shot) }
                     if let a = advice {
                         self.overlay.showRuns(OverlayWindow.runs(for: a, hand: res.state.hand), placement: place)

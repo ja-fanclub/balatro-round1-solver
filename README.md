@@ -35,8 +35,8 @@ click-through panel in the game's own font:
   standard error of the estimate; with 1 discard left the answer is exact and has none.
 - `PLAY  AS KS QS JS 10S   100%`: you already hold a winner.
 
-**ctrl+opt+H** hides the panel and **ctrl+opt+Q** quits. Hover the deck while scanning mid-round so the
-remaining cards are visible. Details, options and limits: [`overlay/README.md`](overlay/README.md).
+**ctrl+opt+Q** hides the panel (the app keeps running) and **ctrl+opt+shift+Q** quits. Mid-round you only need to hover the deck
+if you didn't follow the last discard advice: after an advised discard the app works out the pile itself. Details, options and limits: [`overlay/README.md`](overlay/README.md).
 
 ## Quick start
 
