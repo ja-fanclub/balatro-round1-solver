@@ -1,0 +1,1 @@
+catcheck: 500 keeps x 6 categories, max diff 0.00e+00

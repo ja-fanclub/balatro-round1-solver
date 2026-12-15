@@ -1,0 +1,1 @@
+143949578432 0.482968570 141734969344 Ts exact_actions=3 pruned_cat=24 pruned_full=23 orbits=604128 v1=529487 cert_delta=1e-09 cert_pruned=168 cert_samples=68382

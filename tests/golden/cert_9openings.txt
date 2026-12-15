@@ -1,0 +1,9 @@
+141287546224992 0.597131333 141287512604672 Ts exact_actions=1 pruned_cat=45 pruned_full=72 orbits=745888 v1=581429 cert_delta=1e-09 cert_pruned=100 cert_samples=14330
+1649443733570 0.596439662 1649401659392 Ts exact_actions=3 pruned_cat=27 pruned_full=51 orbits=1357510 v1=1039757 cert_delta=1e-09 cert_pruned=137 cert_samples=33631
+61692943859712 0.860107617 26491358281728 Ts exact_actions=1 pruned_cat=21 pruned_full=157 orbits=135751 v1=55192 cert_delta=1e-09 cert_pruned=39 cert_samples=5645
+32435593052200 0.866792498 14843406974976 Ts exact_actions=2 pruned_cat=76 pruned_full=110 orbits=148995 v1=58456 cert_delta=1e-09 cert_pruned=30 cert_samples=4832
+2405651710016 0.654047088 2405450121216 Ts exact_actions=4 pruned_cat=9 pruned_full=58 orbits=1493261 v1=1056181 cert_delta=1e-09 cert_pruned=147 cert_samples=32360
+143349633843216 0.767441843 2336999079936 Ts exact_actions=2 pruned_cat=22 pruned_full=110 orbits=1221759 v1=710339 cert_delta=1e-09 cert_pruned=84 cert_samples=12616
+989560467620865 0.565274613 844424932229120 Ts exact_actions=2 pruned_cat=17 pruned_full=35 orbits=844479 v1=651801 cert_delta=1e-09 cert_pruned=164 cert_samples=41937
+1693247908028480 0.622682046 1693247906775040 Ts exact_actions=2 pruned_cat=23 pruned_full=61 orbits=844479 v1=612333 cert_delta=1e-09 cert_pruned=132 cert_samples=18515
+361616245760 0.655750157 361582559232 Ts exact_actions=3 pruned_cat=6 pruned_full=44 orbits=284746 v1=180335 cert_delta=1e-09 cert_pruned=165 cert_samples=40046

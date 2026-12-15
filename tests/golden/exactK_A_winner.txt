@@ -1,0 +1,1 @@
+value 0.597131333  p_immediate 0.232993  |Stab| 2  orbits 745888  V1 calls 581429  Ts  

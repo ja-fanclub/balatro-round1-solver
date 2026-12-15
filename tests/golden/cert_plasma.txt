@@ -1,0 +1,1 @@
+103280574520 0.970318369 103280541696 Ts exact_actions=2 pruned_cat=0 pruned_full=0 orbits=1221759 v1=269829 cert_delta=1e-09 cert_pruned=216 cert_samples=11117

@@ -1,0 +1,1 @@
+value 0.526102068  p_immediate 0.144669  |Stab| 2  orbits 98591  V1 calls 85251  Ts  cat cache hit 98%
