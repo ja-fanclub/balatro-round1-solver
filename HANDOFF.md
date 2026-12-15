@@ -406,6 +406,19 @@ Totals validated so far:
 - **What the table does not cover:** for d ≥ 3, regret is measured against a stronger approximate run, not the true optimum. The inner levels play an approximate (racing) policy. An exact d = 3 value is out of reach (6.1), and the information-relaxation upper bound was too loose to bracket it (9.26).
 - Data: `results/round5/accuracy_5s.jsonl` (the 5 s runs) and `accuracy_references.jsonl` (references, the first-pass 5 s runs and exact comparisons).
 
+### 7.5 Win rate per deck (round 7, 3 discards, overlay setting)
+100 random deals per deck (`experiments/deck_winrates.py 100 3`, data `results/decks/winrates_d3.jsonl`), each solved with the overlay's settings. Its re-scored value is an unbiased estimate of P(win) under the overlay's advice (so a slight lower bound on the optimum). SD = spread across deals; SE = of the mean. Deals that already hold a winner count as 1.
+
+| Deck | Mean P(win) | SD across deals | SE | Deals already winning | Worst deal | Median | s/deal |
+|---|---|---|---|---|---|---|---|
+| Standard | 86.4% | 7.4 | 0.7 | 13 | 76.7% | 84.5% | 1.5 |
+| Painted (10-card hand) | 99.2% | 1.0 | 0.1 | 32 | 96.5% | 99.6% | 2.6 |
+| Abandoned | 85.6% | 5.8 | 0.6 | 8 | 76.7% | 84.2% | 0.7 |
+| Checkered | 99.8% | 0.2 | 0.03 | 31 | 98.8% | 99.9% | 1.2 |
+| Plasma | 99.8% | 0.3 | 0.03 | 39 | 98.6% | 99.8% | 1.1 |
+
+Cross-check: following the advice on 160 played Standard rounds won 142 (88.8% ± 2.5), consistent with 86.4% ± 0.7. Erratic isn't supported.
+
 ### 7.3 Structure facts
 - **Draw equivalence** (`archive/draw_equiv.py`):
   - when discards remain after the draw: essentially none (twin classes 1.0×, local group = global stabiliser)

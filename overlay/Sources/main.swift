@@ -1,7 +1,7 @@
 import AppKit
 
 // BalatroOverlay
-//   BalatroOverlay [--scan-key ctrl+opt+s] [--hide-key ctrl+opt+q] [--quit-key ctrl+opt+shift+q]
+//   BalatroOverlay [--scan-key ctrl+opt+s] [--hide-key ctrl+opt+q] [--quit-key ctrl+opt+shift+q] [--record-key ctrl+opt+r]
 //                  [--budget 5] [--options 3] [--solver-dir <repo>] [--random] [--game-dir <Balatro.love dir>] [--no-dock]
 //   BalatroOverlay parse <screenshot.png>               prints what the parser reads and the advice, as JSON
 //   BalatroOverlay preview <screenshot.png> <out.png>   same, plus the overlay drawn onto the screenshot
@@ -10,6 +10,7 @@ struct Options {
     var scanKey = "ctrl+opt+s"
     var hideKey = "ctrl+opt+q"
     var quitKey = "ctrl+opt+shift+q"
+    var recordKey = "ctrl+opt+r"    // toggles whether screen recordings (OBS) see the overlay
     var budget = 5.0
     var options = 3          // discards listed, best first
     var solverDir: String?
@@ -29,6 +30,7 @@ struct Options {
             case "--scan-key": scanKey = next; i += 1
             case "--hide-key": hideKey = next; i += 1
             case "--quit-key": quitKey = next; i += 1
+            case "--record-key": recordKey = next; i += 1
             case "--budget": budget = Double(next) ?? budget; i += 1
             case "--options": options = max(1, min(8, Int(next) ?? options)); i += 1
             case "--solver-dir": solverDir = NSString(string: next).expandingTildeInPath; i += 1
@@ -103,15 +105,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         work.async { OCR.warmUp() }
 
         guard let scan = HotKeys.parse(opts.scanKey), let hide = HotKeys.parse(opts.hideKey),
-              let quit = HotKeys.parse(opts.quitKey) else {
-            fail("Couldn't understand the keys \(opts.scanKey) / \(opts.hideKey) / \(opts.quitKey).")
+              let quit = HotKeys.parse(opts.quitKey), let record = HotKeys.parse(opts.recordKey) else {
+            fail("Couldn't understand the keys \(opts.scanKey) / \(opts.hideKey) / \(opts.quitKey) / \(opts.recordKey).")
             return
         }
         let ok = [HotKeys.register(scan) { [weak self] in self?.scan() },
                   HotKeys.register(hide) { [weak self] in self?.hideOverlay() },
-                  HotKeys.register(quit) { NSApp.terminate(nil) }]
+                  HotKeys.register(quit) { NSApp.terminate(nil) },
+                  HotKeys.register(record) { [weak self] in self?.toggleRecording() }]
         if ok.contains(false) { print("warning: a hotkey is already taken by another app") }
-        print("BalatroOverlay running. Scan: \(scan)  Hide: \(hide)  Quit: \(quit)")
+        print("BalatroOverlay running. Scan: \(scan)  Hide: \(hide)  Quit: \(quit)  Show in recordings: \(record)"
+              + " (now \(OverlayWindow.visibleInRecordings ? "on" : "off"))")
 
         // Ask for Screen Recording now rather than on the first key press.
         Task { _ = try? await Capture.game() }
@@ -128,12 +132,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuScan() { scan() }
     @objc private func menuHide() { hideOverlay() }
+    @objc private func menuRecording() { toggleRecording() }
+
+    func toggleRecording() {
+        let on = !OverlayWindow.visibleInRecordings
+        overlay.setVisibleInRecordings(on)
+        print("overlay visible in screen recordings: \(on ? "on" : "off")")
+    }
 
     // Right-click menu on the Dock icon (Quit is added by macOS).
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()
         menu.addItem(withTitle: "Scan now (\(opts.scanKey))", action: #selector(menuScan), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Hide overlay (\(opts.hideKey))", action: #selector(menuHide), keyEquivalent: "").target = self
+        let rec = menu.addItem(withTitle: "Show in screen recordings (\(opts.recordKey))", action: #selector(menuRecording), keyEquivalent: "")
+        rec.target = self
+        rec.state = OverlayWindow.visibleInRecordings ? .on : .off
         menu.addItem(withTitle: "Show last capture", action: #selector(menuReveal), keyEquivalent: "").target = self
         return menu
     }

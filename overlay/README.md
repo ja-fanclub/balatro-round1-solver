@@ -16,6 +16,7 @@ runs the round-1 solver (`v2`) on it, then shows its advice and the chance of cl
 |---|---|
 | `ctrl+opt+S` | Screenshot, read the game, show a new pick (press again for a fresh read) |
 | `ctrl+opt+Q` | Hide the overlay (and stop a solve in progress); the app keeps running |
+| `ctrl+opt+R` | Show / hide the overlay in screen recordings (OBS: use a Display Capture source, or a Window Capture of BalatroOverlay; a Balatro window capture never contains it) |
 | `ctrl+opt+shift+Q` | Quit the app (or Quit from the Dock icon) |
 
 Right-click the Dock icon for Scan, Hide, "Show last capture" and Quit.
@@ -67,6 +68,7 @@ Keys are written like `cmd+shift+f8`, `ctrl+opt+space`, `f9`. Other options:
 | `--random` | Placeholder mode: 5 random hand cards and a random percentage, no solver. |
 | `--game-dir <dir>` | `Balatro.love`, if the game isn't in the default Steam folder. |
 | `--no-dock` | No Dock icon; only the hotkeys control the app. |
+| `--record-key <key>` | Toggles whether screen recorders (OBS, QuickTime) can see the overlay (default `ctrl+opt+r`; also in the Dock menu, with a checkmark). Off by default; the choice is remembered. |
 
 ## How the solver is called
 

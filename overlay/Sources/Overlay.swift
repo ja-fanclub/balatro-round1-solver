@@ -42,9 +42,21 @@ final class OverlayWindow: NSPanel {
         backgroundColor = .clear
         hasShadow = false
         hidesOnDeactivate = false
-        sharingType = .none          // keep it out of our own screenshots
+        sharingType = Self.visibleInRecordings ? .readOnly : .none
         isReleasedWhenClosed = false
         contentView = label
+    }
+
+    /// Whether screen recorders (OBS, QuickTime, screenshots) can see the panel; remembered across launches.
+    /// Our own captures never include it either way: they take the game window alone or exclude this app.
+    static var visibleInRecordings: Bool {
+        get { UserDefaults.standard.bool(forKey: "visibleInRecordings") }
+        set { UserDefaults.standard.set(newValue, forKey: "visibleInRecordings") }
+    }
+
+    func setVisibleInRecordings(_ on: Bool) {
+        Self.visibleInRecordings = on
+        sharingType = on ? .readOnly : .none
     }
 
     override var canBecomeKey: Bool { false }
