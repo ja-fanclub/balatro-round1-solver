@@ -13,6 +13,7 @@ final class GameAssets {
         ("Magic", 0, 3), ("Nebula", 3, 0), ("Ghost", 6, 2), ("Abandoned", 3, 3), ("Checkered", 1, 3),
         ("Zodiac", 3, 4), ("Painted", 4, 3), ("Anaglyph", 2, 4), ("Plasma", 4, 2), ("Erratic", 2, 3),
         ("Challenge", 0, 4),
+        ("Locked", 4, 0),   // what the game draws for a deck that isn't unlocked
     ]
 
     /// Sprite cell size in the 2x atlases.

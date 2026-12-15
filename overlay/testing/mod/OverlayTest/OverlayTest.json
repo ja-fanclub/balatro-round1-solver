@@ -1,0 +1,13 @@
+{
+	"id": "OverlayTest",
+	"name": "OverlayTest",
+	"display_name": "Overlay test driver",
+	"author": ["balatro_r1"],
+	"description": "Test-only: plays scripted round-1 states, screenshots them and writes the true state. Does nothing unless OVERLAY_TEST_OUT is set.",
+	"prefix": "ovtest",
+	"main_file": "main.lua",
+	"priority": 0,
+	"version": "1.0.0",
+	"dependencies": [],
+	"conflicts": []
+}

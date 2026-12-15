@@ -20,8 +20,11 @@ final class Parser: @unchecked Sendable {  // immutable after init
     private var backTemplates: [BackTemplate] = []
     private let backGridW = 6, backGridH = 8
 
+    private let digits: DigitReader?
+
     init(assets: GameAssets) {
         self.assets = assets
+        digits = DigitReader(fontPath: assets.fontPath)
         for atlas in 0..<assets.deckAtlases.count {
             for suit in Suit.allCases {
                 for rank in 2...14 {
@@ -61,8 +64,8 @@ final class Parser: @unchecked Sendable {  // immutable after init
         if let d = deckLabel?.fraction { res.state.deckCount = [d.0, d.1] }
         var handCount: Int?
         if let h = handLabel?.fraction { handCount = h.0; res.state.handLimit = h.1 }
-        res.state.discards = numberBelow(label: "discard", texts)
-        res.state.hands = numberBelow(label: "hand", texts)
+        res.state.discards = numberBelow(label: "discards", texts, img, debug: &res.debug)
+        res.state.hands = numberBelow(label: "hands", texts, img, debug: &res.debug)
         if res.consumableAnchor == nil { res.state.warnings.append("consumable counter not found") }
         if res.state.discards == nil { res.state.warnings.append("discards not read") }
 
@@ -77,9 +80,11 @@ final class Parser: @unchecked Sendable {  // immutable after init
         if let dl = deckLabel {
             res.state.deck = readDeck(img, label: dl, cardH: cardH, debug: &res.debug)
         }
+        if res.state.deck == nil { res.state.warnings.append("deck not recognised") }
 
         // --- remaining cards ---
-        if let table = readTable(img, texts: texts, debug: &res.debug) {
+        let handTop = Int(handLabel.map { $0.rect.minY - 1.2 * max(cardH, 1) } ?? 0.75 * H)
+        if let table = readTable(img, above: handTop, cardH: cardH, debug: &res.debug) {
             var rem: [String: Int] = [:]
             for (card, n) in table where n > 0 { rem[card.code] = n }
             res.state.remaining = rem
@@ -104,15 +109,24 @@ final class Parser: @unchecked Sendable {  // immutable after init
     // MARK: - Text helpers
 
     /// The integer drawn under a label such as "Discards" (the label text itself is matched loosely).
-    private func numberBelow(label: String, _ texts: [TextBox]) -> Int? {
-        guard let l = texts.first(where: { $0.text.lowercased().hasPrefix(label) }) else { return nil }
+    private func numberBelow(label: String, _ texts: [TextBox], _ img: RGBAImage, debug: inout [String]) -> Int? {
+        // The counter label ("Discards", not the "Discard" button), matched loosely: OCR may drop a letter.
+        guard let l = texts.first(where: { $0.text.lowercased() == label })
+                ?? texts.first(where: { $0.text.lowercased().hasPrefix(String(label.dropLast())) && $0.rect.width > 0 })
+        else { return nil }
+        // The number sits in a box under the label: read its glyphs with the game font.
+        let h = l.rect.height
+        let box = CGRect(x: l.rect.minX - 0.1 * l.rect.width, y: l.rect.maxY - 0.15 * h,
+                         width: 1.2 * l.rect.width, height: 2.9 * h)
+        if let v = digits?.read(img, in: box) { return v }
+        debug.append("\(label): font match failed, trying OCR")
         let cands = texts.filter {
-            $0.midY > l.rect.maxY && $0.midY < l.rect.maxY + 4 * l.rect.height
-                && abs($0.midX - l.midX) < l.rect.width * 0.75
+            $0.midY > l.rect.maxY && $0.midY < l.rect.maxY + 4 * h && abs($0.midX - l.midX) < l.rect.width * 0.75
         }.sorted { $0.midY < $1.midY }
         for c in cands {
-            let digits = c.text.filter(\.isNumber)
-            if !digits.isEmpty, digits.count == c.text.count, let v = Int(digits) { return v }
+            let t = c.text.replacingOccurrences(of: "Ч", with: "4")
+            let digits = t.filter(\.isNumber)
+            if !digits.isEmpty, digits.count == t.count, let v = Int(digits) { return v }
         }
         return nil
     }
@@ -323,154 +337,216 @@ final class Parser: @unchecked Sendable {  // immutable after init
     }
 
     private func readDeck(_ img: RGBAImage, label: TextBox, cardH: Double, debug: inout [String]) -> String? {
-        let h = cardH > 0 ? cardH : label.rect.height * 10
-        let rx0 = max(0, Int(label.midX - 0.75 * h)), rx1 = min(img.width, Int(label.midX + 0.75 * h))
-        let ry0 = max(0, Int(label.rect.minY - 1.5 * h)), ry1 = Int(label.rect.minY)
-        // Flood-fill the pile's white border, starting from the first white pixel above the label.
-        var seed: (Int, Int)?
-        for y in stride(from: ry1 - 1, through: ry0, by: -1) {
-            for dx in stride(from: 0, through: Int(0.3 * h), by: 2) {
-                for x in [Int(label.midX) - dx, Int(label.midX) + dx] where img.inside(x, y) && Pixel.isWhite(img.px(x, y)) {
-                    seed = (x, y); break
-                }
-                if seed != nil { break }
+        // The pile's top card sits just above the counter label. Slide every deck back over that area
+        // (positions and sizes) and keep the best fit. Cells are compared as 6x8 colour means, and the
+        // worst quarter of cells is ignored: hovering the pile covers its middle with "View Deck".
+        let h = cardH > 0 ? cardH : label.rect.height * 9
+        let rx0 = max(0, Int(label.midX - 0.9 * h)), rx1 = min(img.width, Int(label.midX + 0.9 * h))
+        let ry0 = max(0, Int(label.rect.minY - 1.7 * h)), ry1 = max(ry0 + 1, Int(label.rect.minY))
+        let rw = rx1 - rx0, rh = ry1 - ry0
+        guard rw > 10, rh > 10 else { return nil }
+        // Summed-area table per channel.
+        var sat = [[Double]](repeating: [Double](repeating: 0, count: (rw + 1) * (rh + 1)), count: 3)
+        for y in 0..<rh {
+            var row = [0.0, 0.0, 0.0]
+            for x in 0..<rw {
+                let p = img.px(rx0 + x, ry0 + y)
+                row[0] += Double(p.r); row[1] += Double(p.g); row[2] += Double(p.b)
+                for c in 0..<3 { sat[c][(y + 1) * (rw + 1) + x + 1] = sat[c][y * (rw + 1) + x + 1] + row[c] }
             }
-            if seed != nil { break }
         }
-        guard let s = seed else { debug.append("deck: pile not found"); return nil }
-        var seen = Set<Int>(), stack = [s]
-        var minX = s.0, maxX = s.0, minY = s.1, maxY = s.1
-        while let (x, y) = stack.popLast() {
-            guard x >= rx0, x < rx1, y >= ry0, y < ry1 else { continue }
-            let key = y * img.width + x
-            if seen.contains(key) || !Pixel.isWhite(img.px(x, y)) { continue }
-            seen.insert(key)
-            minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
-            stack.append((x + 1, y)); stack.append((x - 1, y)); stack.append((x, y + 1)); stack.append((x, y - 1))
+        func mean(_ c: Int, _ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) -> Float {
+            let W = rw + 1
+            let s = sat[c][y1 * W + x1] - sat[c][y0 * W + x1] - sat[c][y1 * W + x0] + sat[c][y0 * W + x0]
+            return Float(s / Double(max(1, (x1 - x0) * (y1 - y0))) / 255)
         }
-        let rect = CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
-        guard rect.width > 0.4 * h, rect.height > 0.6 * h else {
-            debug.append("deck: pile box too small \(rect)"); return nil
+        let aspect = Double(GameAssets.cellW) / Double(GameAssets.cellH), inset = 0.08
+        let nCells = backGridW * backGridH, keep = nCells * 3 / 4
+        // Best (score, template) for a card of height `ch` centred at `cx` (region coords) with bottom at `by`.
+        func score(_ cx: Double, _ by: Double, _ ch: Double) -> (Float, Int)? {
+            let cw = ch * aspect
+            let x = cx - cw / 2 + cw * inset, y = by - ch + ch * inset
+            let w = cw * (1 - 2 * inset), hh = ch * (1 - 2 * inset)
+            guard x >= 0, y >= 0, x + w <= Double(rw), y + hh <= Double(rh) else { return nil }
+            var g = [Float](repeating: 0, count: nCells * 3)
+            for gy in 0..<backGridH {
+                let y0 = Int(y + hh * Double(gy) / Double(backGridH)), y1 = max(y0 + 1, Int(y + hh * Double(gy + 1) / Double(backGridH)))
+                for gx in 0..<backGridW {
+                    let x0 = Int(x + w * Double(gx) / Double(backGridW)), x1 = max(x0 + 1, Int(x + w * Double(gx + 1) / Double(backGridW)))
+                    for c in 0..<3 { g[(gy * backGridW + gx) * 3 + c] = mean(c, x0, y0, x1, y1) }
+                }
+            }
+            var best: (Float, Int) = (.infinity, -1)
+            var errs = [Float](repeating: 0, count: nCells)
+            for (ti, t) in backTemplates.enumerated() {
+                for i in 0..<nCells {
+                    var e: Float = 0
+                    for c in 0..<3 { let d = g[i * 3 + c] - t.grid[i * 3 + c]; e += d * d }
+                    errs[i] = e
+                }
+                errs.sort()
+                var s: Float = 0
+                for i in 0..<keep { s += errs[i] }
+                s /= Float(keep * 3)
+                if s < best.0 { best = (s, ti) }
+            }
+            return best
         }
-        let g = gridMeans(img, rect)
-        var scores: [(String, Float)] = backTemplates.map { t in
-            var s: Float = 0
-            for i in 0..<g.count { let d = g[i] - t.grid[i]; s += d * d }
-            return (t.name, s / Float(g.count))
+        let lx = label.midX - Double(rx0), ly = label.rect.minY - Double(ry0)
+        var best: (s: Float, t: Int, cx: Double, by: Double, ch: Double) = (.infinity, -1, 0, 0, 0)
+        let coarse = max(2.0, h / 60)
+        for ch in stride(from: 0.8 * h, through: 1.15 * h, by: 0.05 * h) {
+            for cx in stride(from: lx - 0.3 * h, through: lx + 0.3 * h, by: coarse) {
+                for by in stride(from: ly - 0.6 * h, through: ly, by: coarse) {
+                    if let r = score(cx, by, ch), r.0 < best.s { best = (r.0, r.1, cx, by, ch) }
+                }
+            }
         }
-        scores.sort { $0.1 < $1.1 }
-        debug.append("deck: pile \(rect), " + scores.prefix(3).map { String(format: "%@ %.4f", $0.0, $0.1) }.joined(separator: ", "))
-        return scores.first?.0
+        guard best.t >= 0 else { debug.append("deck: pile not found"); return nil }
+        let c0 = best
+        for ch in stride(from: c0.ch - 0.04 * h, through: c0.ch + 0.04 * h, by: 0.01 * h) {
+            for cx in stride(from: c0.cx - coarse, through: c0.cx + coarse, by: 1) {
+                for by in stride(from: c0.by - coarse, through: c0.by + coarse, by: 1) {
+                    if let r = score(cx, by, ch), r.0 < best.s { best = (r.0, r.1, cx, by, ch) }
+                }
+            }
+        }
+        // Runner-up deck at the same place, for the log.
+        let name = backTemplates[best.t].name
+        debug.append(String(format: "deck: pile at (%.0f,%.0f) h %.0f (card h %.0f) -> %@ %.4f",
+                            best.cx + Double(rx0), best.by + Double(ry0), best.ch, h, name, best.s))
+        // Correct matches score ~0.002-0.01; far above that the pile is covered or isn't a known back.
+        guard name != "Locked", best.s < 0.02 else { return nil }
+        return name
     }
 
     // MARK: - View Deck table
 
     /// Reads the per-card counts of the View Deck popup, or nil if it isn't on screen.
-    private func readTable(_ img: RGBAImage, texts: [TextBox], debug: inout [String]) -> [Card: Int]? {
-        // The four suit totals: integers stacked in a column at the table's left.
-        // Totals sit on grey pills; the "1"s of the grid sit on coloured bars, so check left of the text.
-        let ints = texts.filter { t in
-            guard Int(t.text) != nil, t.text.count <= 2 else { return false }
-            let x = Int(t.rect.minX - 0.4 * t.rect.height), y = Int(t.midY)
-            guard img.inside(x, y) else { return false }
-            let p = img.px(x, y)
-            return max(p.r, p.g, p.b) - min(p.r, p.g, p.b) < 35
-        }
-        // Bar of a row: the coloured run right of the totals, ending where the dark grey panel returns.
-        // `maxGap` bridges the dark text shadows inside a bar but not the panel margin after it.
-        func bar(y: Int, from x0: Int, maxSkip: Int, maxGap: Int) -> (start: Int, end: Int)? {
-            // Bars are coloured; the pills, panel and borders around them are near-grey (saturation
-            // <= ~24). The dark clubs bar is the least saturated (~34 measured), hence 28.
-            func coloured(_ x: Int) -> Bool {
+    ///
+    /// Found from pixels alone: four coloured bars of equal span, evenly spaced, each with the dark
+    /// panel on both ends. Every cell's count and every suit total is then read with the game font.
+    private func readTable(_ img: RGBAImage, above yLimit: Int, cardH: Double, debug: inout [String]) -> [Card: Int]? {
+        func sat(_ p: (r: Int, g: Int, b: Int, a: Int)) -> Int { max(p.r, p.g, p.b) - min(p.r, p.g, p.b) }
+        let minLen = Int(1.4 * max(cardH, Double(img.height) / 8))
+        // The longest bar-like run of row y: coloured or white (digit) pixels, broken only by grey
+        // stretches (the panel) longer than `maxGap`, with grey panel pixels on both ends.
+        let maxGap = max(3, Int(max(cardH, Double(img.height) / 8) / 32))   // shorter than bar-to-border
+        func run(_ y: Int) -> (start: Int, end: Int)? {
+            var best: (Int, Int)?
+            var x = 1
+            while x < img.width - 3 {
                 let p = img.px(x, y)
-                return max(p.r, p.g, p.b) - min(p.r, p.g, p.b) >= 28
+                guard sat(p) >= 28, sat(img.px(x - 1, y)) < 28 else { x += 1; continue }
+                let start = x
+                var end = x, miss = 0
+                while x < img.width && miss <= maxGap {
+                    let q = img.px(x, y)
+                    if sat(q) >= 28 || Pixel.isWhite(q) { end = x; miss = 0 } else { miss += 1 }
+                    x += 1
+                }
+                // Grey panel right after the end.
+                let after = img.px(min(img.width - 1, end + 2), y)
+                if end - start >= minLen, sat(after) < 28, end - start > (best.map { $0.1 - $0.0 } ?? 0) {
+                    best = (start, end)
+                }
+                x = max(x, end + 1)
             }
-            guard y >= 0, y < img.height else { return nil }
-            var x = max(0, x0)
-            while x + 3 < img.width && !(coloured(x) && coloured(x + 1) && coloured(x + 2)) {
-                x += 1
-                if x - x0 > maxSkip { return nil }
-            }
-            // A real bar has the grey pill/panel before it and the panel after it.
-            guard x > x0 + 1 else { return nil }
-            let start = x
-            // Along the bar: its own colour (dim "0" digits are close to it) or a white digit.
-            let c = img.px(min(start + 3, img.width - 1), y)
-            func inBar(_ x: Int) -> Bool {
-                let p = img.px(x, y)
-                return Pixel.isWhite(p) || abs(p.r - c.r) + abs(p.g - c.g) + abs(p.b - c.b) < 70
-            }
-            var end = start, miss = 0
-            while x < img.width && miss <= maxGap {
-                if inBar(x) { end = x; miss = 0 } else { miss += 1 }
-                x += 1
-            }
-            return miss > maxGap ? (start, end) : nil
+            return best
         }
-        // OCR often drops single-digit totals, so two aligned totals fix the spacing; bars confirm rows.
-        var found: (ys: [Int], totals: [Int?], x: Int)?
-        for a in ints.sorted(by: { $0.rect.minX < $1.rect.minX }) {
-            let col = ints.filter { abs($0.rect.maxX - a.rect.maxX) < a.rect.height * 0.8 }.sorted { $0.midY < $1.midY }
-            guard col.count >= 2 else { continue }
-            let gaps = (0..<(col.count - 1)).map { col[$0 + 1].midY - col[$0].midY }
-            let g = gaps.min()!
-            guard g > a.rect.height * 1.1,
-                  gaps.allSatisfy({ abs($0 / g - ($0 / g).rounded()) < 0.2 && ($0 / g).rounded() <= 3 }) else { continue }
-            let x0 = Int(col.map(\.rect.maxX).max()!) + 2
-            var ok: [Int] = []
-            for k in -3...6 {
-                let y = Int(col[0].midY + Double(k) * g)
-                if let r = bar(y: y, from: x0, maxSkip: Int(2 * g), maxGap: max(3, Int(0.18 * g))),
-                   Double(r.end - r.start) > 5 * g {
-                    ok.append(y)
-                    if ok.count == 4 { break }
-                } else { ok = [] }
+        // Rows with a bar, grouped into bands of consecutive rows with about the same span.
+        // Rows of one bar share its colour; the darker drop shadow under a bar starts a new band.
+        func colour(_ y: Int, _ r: (start: Int, end: Int)) -> [Int] {
+            var ch: [[Int]] = [[], [], []]
+            for k in 1...24 {
+                let p = img.px(r.start + (r.end - r.start) * k / 25, y)
+                if Pixel.isWhite(p) { continue }
+                ch[0].append(p.r); ch[1].append(p.g); ch[2].append(p.b)
             }
-            guard ok.count == 4 else { continue }
-            let totals: [Int?] = ok.map { y in col.first { abs($0.midY - Double(y)) < g / 3 }.flatMap { Int($0.text) } }
-            found = (ok, totals, x0)
-            break
+            return ch.map { $0.isEmpty ? 255 : $0.sorted()[$0.count / 2] }
         }
-        guard let rows = found else { debug.append("table: not on screen"); return nil }
-        let rowGap = Double(rows.ys[3] - rows.ys[0]) / 3
-
-        // All four bars span the same columns: take the widest reading.
-        let spans = rows.ys.compactMap { bar(y: $0, from: rows.x, maxSkip: Int(2 * rowGap), maxGap: max(3, Int(0.18 * rowGap))) }
-        guard spans.count == 4 else { debug.append("table: bars not found"); return nil }
-        let start = spans.map(\.start).min()!, end = spans.map(\.end).max()!
+        var bands: [(y0: Int, y1: Int, starts: [Int], ends: [Int], col: [Int])] = []
+        for y in stride(from: 2, to: max(3, min(img.height - 2, yLimit)), by: 2) {
+            if let dy = ProcessInfo.processInfo.environment["TABLE_DEBUG_Y"].flatMap(Int.init), abs(dy - y) <= 1 {
+                var segs: [String] = []
+                var x = 0, prev = -1
+                while x < img.width {
+                    let q = img.px(x, y)
+                    let k = Pixel.isWhite(q) ? 2 : (sat(q) >= 28 ? 1 : 0)
+                    if k != prev { segs.append("\(x):\(["g", "c", "w"][k])(\(q.r),\(q.g),\(q.b))"); prev = k }
+                    x += 1
+                }
+                print("row \(y): " + segs.joined(separator: " "))
+            }
+            guard let r = run(y) else { continue }
+            let c = colour(y, r)
+            if var last = bands.last, y - last.y1 <= 4,
+               abs(r.start - last.starts.sorted()[last.starts.count / 2]) < minLen / 20,
+               abs(r.end - last.ends.sorted()[last.ends.count / 2]) < minLen / 20,
+               abs(c[0] - last.col[0]) + abs(c[1] - last.col[1]) + abs(c[2] - last.col[2]) < 45 {
+                last.y1 = y; last.starts.append(r.start); last.ends.append(r.end)
+                bands[bands.count - 1] = last
+            } else {
+                bands.append((y, y, [r.start], [r.end], c))
+            }
+        }
+        func med(_ a: [Int]) -> Int { a.sorted()[a.count / 2] }
+        let cands = bands.filter { $0.y1 - $0.y0 >= max(6, Int(cardH / 20)) }
+        // Four evenly spaced bands with the same span.
+        var rows: [(y: Int, h: Int)]?
+        var span = (0, 0)
+        if cands.count >= 4 {
+            search: for i in 0...(cands.count - 4) {
+                let q = Array(cands[i..<(i + 4)])
+                // Spacing from the bar tops: a dark bar can lose its bottom rows to its shadow.
+                let tops = q.map(\.y0)
+                let gaps = (0..<3).map { tops[$0 + 1] - tops[$0] }
+                let s0 = q.map { med($0.starts) }, e0 = q.map { $0.ends.max()! }
+                let len = e0[0] - s0[0]
+                guard gaps.max()! - gaps.min()! <= max(4, gaps.min()! / 8),
+                      s0.max()! - s0.min()! <= len / 40 + 2, e0.max()! - e0.min()! <= len / 25 + 2 else { continue }
+                let bh = q.map { $0.y1 - $0.y0 }.max()!
+                rows = q.map { ($0.y0 + bh / 2, bh) }
+                span = (s0.min()!, e0.max()!)
+                break search
+            }
+        }
+        guard let rows else {
+            debug.append("table: not on screen; bands " + cands.map { "y\($0.y0)-\($0.y1) x\(med($0.starts))-\($0.ends.max()!)" }.joined(separator: ", "))
+            return nil
+        }
+        let cellW = Double(span.1 - span.0 + 1) / 13
+        let rowGap = Double(rows[3].y - rows[0].y) / 3
+        debug.append("table: bars x \(span.0)-\(span.1), rows \(rows.map(\.y))")
+        let white: ((r: Int, g: Int, b: Int, a: Int)) -> Bool = { $0.r >= 190 && $0.g >= 190 && $0.b >= 190 }
         var counts: [Card: Int] = [:]
+        var fail = false
         for si in 0..<4 {
-            let y = rows.ys[si]
-            let cellW = Double(end - start + 1) / 13
-            debug.append("table: row \(si) y=\(y) bar \(start)-\(end)")
-            guard cellW > 3 else { debug.append("table: bar not found"); return nil }
-            var rowSum = 0
+            let y = Double(rows[si].y), bh = max(Double(rows[si].h) + 6, 0.8 * rowGap)
+            var rowSum = 0, cells: [String] = []
             for col in 0..<13 {
-                let rank = 14 - col
-                let cx = Double(start) + (Double(col) + 0.5) * cellW
-                let hx = Int(0.32 * cellW), hy = Int(0.32 * rowGap)
+                let rect = CGRect(x: Double(span.0) + Double(col) * cellW + 0.08 * cellW, y: y - bh / 2,
+                                  width: 0.84 * cellW, height: bh)
+                // Zero counts are drawn dim, so a cell without white pixels holds none.
                 var bright = 0
-                for yy in (y - hy)...(y + hy) {
-                    for xx in (Int(cx) - hx)...(Int(cx) + hx) where img.inside(xx, yy) {
-                        let p = img.px(xx, yy)
-                        if p.r >= 200 && p.g >= 200 && p.b >= 200 { bright += 1 }
-                    }
+                for yy in Int(rect.minY)..<Int(rect.maxY) {
+                    for xx in Int(rect.minX)..<Int(rect.maxX) where img.inside(xx, yy) && white(img.px(xx, yy)) { bright += 1 }
                 }
                 var n = 0
-                if bright >= max(4, (2 * hx + 1) * (2 * hy + 1) / 40) {
-                    n = 1
-                    // A count above 1 (duplicates) is taken from OCR when it read one.
-                    if let t = texts.first(where: { abs($0.midX - cx) < cellW / 2 && abs($0.midY - Double(y)) < rowGap / 2 }),
-                       let v = Int(t.text), v > 0 { n = v }
+                if bright >= max(4, Int(rect.width * rect.height) / 60) {
+                    if let v = digits?.read(img, in: rect, glyph: white), v > 0 { n = v }
+                    else { n = 1; fail = true; cells.append("?") }
                 }
-                counts[Card(rank: rank, suit: Suit(rawValue: si)!)] = n
+                counts[Card(rank: 14 - col, suit: Suit(rawValue: si)!)] = n
                 rowSum += n
             }
-            if let total = rows.totals[si], total != rowSum {
-                debug.append("table: \(Suit(rawValue: si)!.letter) row reads \(rowSum), total says \(total)")
-            }
+            // The suit total, on the grey pill left of the bar.
+            let pill = CGRect(x: Double(span.0) - 1.9 * cellW, y: y - bh / 2, width: 1.75 * cellW, height: bh)
+            let total = digits?.read(img, in: pill, glyph: white)
+            debug.append("table: \(Suit(rawValue: si)!.letter) y=\(Int(y)) sum \(rowSum) total \(total.map(String.init) ?? "?")" + (cells.isEmpty ? "" : " unread cells"))
+            if let t = total, t != rowSum { fail = true }
         }
-        debug.append("table: read")
+        if fail { debug.append("table: some cells or totals disagree") }
         return counts
     }
 

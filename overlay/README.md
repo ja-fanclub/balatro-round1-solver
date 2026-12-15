@@ -125,3 +125,16 @@ BalatroOverlay preview shot.png out.png    # same, plus the overlay drawn onto t
 - A card being dragged or hovered (enlarged) can be misread; keep the mouse on the deck.
 - Parsing takes about 1.2 s on an M4 Pro (most of it OCR and corner matching).
 - The solver models only the round-1 Small Blind (target 300, no jokers, base hand levels).
+
+## Testing the screenshot reader
+
+`testing/run_game_test.sh <outdir> [cases per size] [sizes] [seed]` runs Balatro (Steam copy, with lovely) on a
+throwaway profile with a test-only mod (`testing/mod/OverlayTest`, inert unless the script starts it). It plays
+random round-1 states (all decks unlocked in that profile, high contrast on/off, mid-round discards, raised
+cards, View Deck table shown or not) and writes `case_NNN.png` plus the true state `case_NNN.json`.
+Then `BalatroOverlay check <outdir>` parses every screenshot and reports each field that differs.
+
+```
+testing/run_game_test.sh /tmp/gt 4 1512x945,1024x640
+BalatroOverlay.app/Contents/MacOS/BalatroOverlay check /tmp/gt
+```

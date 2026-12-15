@@ -16,6 +16,7 @@ struct Options {
     var gameDir = GameAssets.defaultGameDir
     var parsePath: String?
     var previewOut: String?
+    var checkDir: String?
     var dock = true
 
     init(_ args: [String]) {
@@ -33,6 +34,7 @@ struct Options {
             case "--no-dock": dock = false      // no Dock icon (then only the hotkeys control the app)
             case "--game-dir": gameDir = NSString(string: next).expandingTildeInPath; i += 1
             case "parse": parsePath = next; i += 1
+            case "check": checkDir = next; i += 1   // check <dir>: case_*.png against case_*.json (overlay/testing)
             case "preview":   // preview <screenshot.png> <out.png>: draws the overlay onto the screenshot
                 parsePath = next; previewOut = i + 2 < args.count ? args[i + 2] : "preview.png"; i += 2
             default: break
@@ -199,6 +201,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 setvbuf(stdout, nil, _IOLBF, 0)
 let opts = Options(CommandLine.arguments)
+
+/// Parses every case_NNN.png in `dir` and compares it with the true state in case_NNN.json.
+func runCheck(_ dir: String, gameDir: String) -> Int32 {
+    guard let assets = GameAssets(gameDir: gameDir) else { print("game files not found"); return 1 }
+    let parser = Parser(assets: assets)
+    let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [])
+        .filter { $0.hasPrefix("case_") && $0.hasSuffix(".json") }.sorted()
+    var fields: [String: (ok: Int, n: Int)] = [:]
+    var perfect = 0
+    for f in files {
+        let base = dir + "/" + f.dropLast(5)
+        guard let data = FileManager.default.contents(atPath: base + ".json"),
+              let t = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let img = RGBAImage.load(path: base + ".png") else { continue }
+        let s = parser.parse(img).state
+        var bad: [String] = []
+        func check(_ name: String, _ ok: Bool, _ msg: @autoclosure () -> String) {
+            fields[name, default: (0, 0)].n += 1
+            if ok { fields[name]!.ok += 1 } else { bad.append(msg()) }
+        }
+        let hand = t["hand"] as? [String] ?? []
+        check("deck", s.deck == t["deck"] as? String, "deck \(s.deck ?? "nil") vs \(t["deck"] ?? "")")
+        check("hand", s.hand.map(\.code) == hand, "hand \(s.hand.map(\.code).joined(separator: " ")) vs \(hand.joined(separator: " "))")
+        check("discards", s.discards == t["discards"] as? Int, "discards \(s.discards.map(String.init) ?? "nil") vs \(t["discards"] ?? "")")
+        check("hands", s.hands == t["hands"] as? Int, "hands \(s.hands.map(String.init) ?? "nil") vs \(t["hands"] ?? "")")
+        check("handLimit", s.handLimit == t["handLimit"] as? Int, "handLimit \(s.handLimit.map(String.init) ?? "nil") vs \(t["handLimit"] ?? "")")
+        let dc = t["deckCount"] as? [Int] ?? []
+        check("deckCount", s.deckCount == dc, "deckCount \(s.deckCount ?? []) vs \(dc)")
+        let truthRem = (t["remaining"] as? [String: Int]) ?? [:]
+        if t["tableShown"] as? Bool == true {
+            check("table", s.remainingSource == "table" && s.remaining == truthRem,
+                  "table \(s.remainingSource ?? "nil"): \(s.remaining?.count ?? 0) kinds vs \(truthRem.count)")
+        } else if let r = s.remaining {   // inferred: must be right when given
+            check("inferred", r == truthRem, "inferred pile wrong")
+        }
+        if bad.isEmpty { perfect += 1 }
+        print("\(f.dropLast(5)) [\(t["deck"] ?? "")\(t["highContrast"] as? Bool == true ? ", hc" : "")\(t["tableShown"] as? Bool == true ? ", table" : "")\((t["raised"] as? [String])?.isEmpty == false ? ", raised" : "")] "
+              + (bad.isEmpty ? "ok" : bad.joined(separator: "; ")))
+    }
+    print("\n\(perfect)/\(files.count) cases fully right")
+    for (k, v) in fields.sorted(by: { $0.key < $1.key }) { print("  \(k): \(v.ok)/\(v.n)") }
+    return perfect == files.count ? 0 : 2
+}
+
+if let dir = opts.checkDir { exit(runCheck(dir, gameDir: opts.gameDir)) }
 
 if let path = opts.parsePath {
     guard let assets = GameAssets(gameDir: opts.gameDir) else {
