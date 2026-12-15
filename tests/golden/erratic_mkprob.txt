@@ -1,0 +1,3 @@
+seed 0: OK, 1487 type edges, 14500 physical edges
+seed 1: OK, 2486 type edges, 19123 physical edges
+seed 2: OK, 2543 type edges, 11636 physical edges

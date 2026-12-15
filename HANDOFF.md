@@ -16,6 +16,7 @@ for f in (rules.standard,rules.plasma,rules.abandoned):
     p=f(); o,g=sy.automorphisms(p); el=sy.closure(g,len(p.types))
     open(f'cache/{p.name}.grp','w').write(f'{len(el)} {len(p.types)}\n'+'\n'.join(' '.join(map(str,e)) for e in el)+'\n')"
 clang -O3 -mcpu=native -Wall -Wextra -o v2 v2.c -lm                  # must compile with 0 warnings
+erratic/build.sh                                                      # v2e (v2.c with -DERRATIC) and erratic/mkprob
 tests/regress.sh ./v2 /tmp/out && diff -r tests/golden /tmp/out      # must print nothing (~2.5 min)
 ```
 
@@ -90,7 +91,7 @@ Every card lies in some edge of a fresh deck, so **there are no dead cards at th
 - **Painted** = `Standard.prob` with 10-card hands; hand size is always `popcount(H)`.
 - **Checkered** (`cache/Checkered.prob`, `.grp`, written by `export_problems.py`) = 52 *physical* cards in Standard layout: copy c of (rank r, suit s ∈ {♠, ♥}) is bit 4(r − 2) + s + 2c. So the second copies sit in the C/D slots, `decode.py` prints them as ♣/♦, and the flush groups are {0, 2} and {1, 3}. Edges are the 4,155 type-multiset edges expanded to 47,873 physical edges (checked against `rules.py` on 20,000 random hands: 0 mismatches). Duplicates can't form a flush house or five of a kind (only 2 copies per suit), so the win rule is Standard's with merged suits.
 - `.grp` for Checkered: the 12-element type group lifted, × the global copy swap per suit = 48 elements. The 2²⁶ per-rank copy swaps aren't listed; the solver handles them analytically (3.8).
-- **Erratic is not supported in C** (copy counts vary per type); Python handles it.
+- **Erratic is a separate binary, `v2e`** (round 8, section 15): `v2.c` compiled with `-DERRATIC` plus `erratic/kernels.h`; the normal `v2` build compiles none of it (its machine code is byte-identical with and without the Erratic code). Problems come from `erratic/mkprob` per deck or pile.
 
 ---
 
@@ -407,17 +408,30 @@ Totals validated so far:
 - Data: `results/round5/accuracy_5s.jsonl` (the 5 s runs) and `accuracy_references.jsonl` (references, the first-pass 5 s runs and exact comparisons).
 
 ### 7.5 Win rate per deck (round 7, 3 discards, overlay setting)
-100 random deals per deck (`experiments/deck_winrates.py 100 3`, data `results/decks/winrates_d3.jsonl`), each solved with the overlay's settings. Its re-scored value is an unbiased estimate of P(win) under the overlay's advice (so a slight lower bound on the optimum). SD = spread across deals; SE = of the mean. Deals that already hold a winner count as 1.
+100 random deals per deck (`experiments/deck_winrates.py 100 3`, data `results/decks/winrates_d3.jsonl`), each solved with the overlay's settings. Its re-scored value is an unbiased estimate of P(win) under the overlay's advice (so a slight lower bound on the optimum). SD = spread across deals; 95% CI = confidence interval of the deck's mean (t, 99 df; it includes the per-deal estimation noise). Deals that already hold a winner count as 1.
 
-| Deck | Mean P(win) | SD across deals | SE | Deals already winning | Worst deal | Median | s/deal |
+| Deck | Mean P(win) | 95% CI | SD across deals | Deals already winning | Worst deal | Median | s/deal |
 |---|---|---|---|---|---|---|---|
-| Standard | 86.4% | 7.4 | 0.7 | 13 | 76.7% | 84.5% | 1.5 |
-| Painted (10-card hand) | 99.2% | 1.0 | 0.1 | 32 | 96.5% | 99.6% | 2.6 |
-| Abandoned | 85.6% | 5.8 | 0.6 | 8 | 76.7% | 84.2% | 0.7 |
-| Checkered | 99.8% | 0.2 | 0.03 | 31 | 98.8% | 99.9% | 1.2 |
-| Plasma | 99.8% | 0.3 | 0.03 | 39 | 98.6% | 99.8% | 1.1 |
+| Standard | 86.4% | 85.0–87.9% | 7.4 | 13 | 76.7% | 84.5% | 1.5 |
+| Painted (10-card hand) | 99.2% | 99.0–99.3% | 1.0 | 32 | 96.5% | 99.6% | 2.6 |
+| Abandoned | 85.6% | 84.5–86.8% | 5.8 | 8 | 76.7% | 84.2% | 0.7 |
+| Checkered | 99.8% | 99.7–99.8% | 0.2 | 31 | 98.8% | 99.9% | 1.2 |
+| Plasma | 99.8% | 99.7–99.8% | 0.3 | 39 | 98.6% | 99.8% | 1.1 |
+| Red (Standard, 4 discards) | 94.9% | 94.3–95.5% | 3.0 | 13 | 90.2% | 94.4% | 3.7 |
 
-Cross-check: following the advice on 160 played Standard rounds won 142 (88.8% ± 2.5), consistent with 86.4% ± 0.7. Erratic isn't supported.
+Red deck = Standard with 4 discards (`DECKS=Standard deck_winrates.py 100 4 … winrates_d3.jsonl`, same deals, `results/decks/winrates_d4.jsonl`): +8.5 pts over 3 discards (95% CI 7.6–9.4, paired).
+
+**With 2 discards**, the same deals (`deck_winrates.py 100 2 … winrates_d3.jsonl`, data `results/decks/winrates_d2.jsonl`; ~0.1 s per deal):
+
+| Deck | Mean P(win) | 95% CI | SD across deals | Worst deal | Median | s/deal | Gain from a 3rd discard (paired, same deals) |
+|---|---|---|---|---|---|---|---|
+| Standard | 69.5% | 66.5–72.5% | 15.2 | 48.1% | 64.8% | 0.10 | +16.9 (95% CI 15.3–18.5) pts |
+| Painted | 94.6% | 93.5–95.7% | 5.4 | 80.2% | 95.7% | 0.22 | +4.5 (95% CI 3.6–5.4) pts |
+| Abandoned | 66.3% | 63.6–69.0% | 13.6 | 39.5% | 62.9% | 0.07 | +19.3 (95% CI 17.7–20.9) pts |
+| Checkered | 97.6% | 97.1–98.2% | 2.6 | 90.4% | 98.5% | 0.11 | +2.2 (95% CI 1.7–2.6) pts |
+| Plasma | 98.2% | 97.8–98.5% | 1.9 | 93.6% | 98.4% | 0.09 | +1.6 (95% CI 1.3–1.9) pts |
+
+Cross-check: following the advice on 160 played Standard rounds won 142 (88.8% ± 2.5), consistent with 86.4% (95% CI 85.0–87.9%). Erratic isn't supported.
 
 ### 7.3 Structure facts
 - **Draw equivalence** (`archive/draw_equiv.py`):
@@ -498,6 +512,12 @@ Cross-check: following the advice on 160 played Standard rounds won 142 (88.8% �
 32. **(round 7) No inner re-score** (`RESCORE_IN=0`, light inner): fastest at d = 4 (3.85 s/game, regret −0.013) but the shown % is then ~0.25 pts optimistic (inner winner's curse). `RESCORE_IN=4` keeps it honest (≤ 0) for +0.7 s/game at d = 4.
 33. **(round 7) P(K, m + 5) shortlist inside inner d = 3 levels** (as the top level does): every inner race then computes the proxy for all ~219 keeps serially; a d = 4 solve got 1 sampling round in 10.6 s (vs 39 in 4.8 s). Far too expensive per sample; removed.
 34. **(round 7) Multifidelity control variate with an estimated mean** (approximate control variates, Gorodetsky et al. 2020). At d ≥ 3, besides each expensive sample v (an inner race) on draw s, the cheap value L = V1(K ∪ X_s) (the same hand with one discard left) was computed on r× as many draws (r = 8 at d = 3, 32 at d = 4, by the pool); v − α(L − mean of all L) with α, β from one pooled regression, and the noise of the L means added to the stopping test. Measured first (`cvdump`): corr(v, L) 0.91 at d = 3 and 0.88–0.91 at d = 4 (a d = 2 race as L: 0.90–0.92, 20× dearer); on paired differences 3.1× (d = 3) and 5.6× (d = 4) variance cut, vs 1.6× / 2.3× for the known-mean control. L costs 0.1–0.2 ms vs 3–5 ms (d = 3) and ~60 ms (d = 4) per sample. In play (`pmf5` vs `pil5`, `results/round7/o2_*`): **slower**, 1.74 vs 1.28 s/round at d = 3 and 5.06 vs 4.97 at d = 4, same regret (−0.005 / −0.001 pts). (Rechecked on an idle machine, interleaved: still slower at d = 3, 1.44 vs 1.10 s/round, but 6% faster at d = 4, 4.57 vs 4.88, with +0.018 pts/round regret; see section 13.) At d = 3 the cheap draws add ~25% per expensive sample and the pick is usually settled early anyway; at d = 4 solves run to the cap on near-ties (rivals within ε), where a smaller SE doesn't end the race. Removed.
+35. **(round 8) Interleaved suffix-memo slots, again** (key + value + generation in one 32-byte entry at 2^20 slots): 4–16% *slower*, as 22 said. What did pay was a *smaller* table and, later, a 64-bit key with 16-byte entries (the code-search winner).
+36. **(round 8) Per-deck builds** (RULE, GROUPS, NGRP, NIB and GM as compile-time constants, Standard-only binary): 0.99–1.03× vs the runtime-dispatched build, i.e. nothing, once the hot loops are cloned per rule and category (section 14). Same for a per-discard-count build: every depth spends its time in the same leaf code, so there is nothing to specialise.
+37. **(round 8) `catP` cache size** 2^18 / 2^19 / 2^20 vs 2^21: within ±4% noise in both directions. Kept 2^21.
+38. **(round 8) Generic `P_dp` cloned per (RULE, rank, straight)**: Checkered −2.5% (two runs), others ±1%. Kept (it costs nothing), but it is not a lever.
+39. **(round 8) `SUFCUT=0` with the new build**: Standard races 1–2% faster without the memo, Painted 12% and Plasma 6% slower, exact action 20% slower. Kept on.
+40. **(round 8) Code-search candidates that lost**: restructuring `dp1_step_t` (decode once, precomputed per-rank weight tables, fused key building: 0.98–1.08×) and a per-call direct-mapped cache in front of the memo (0.92–0.98×, superseded). The transition itself is not the bottleneck; the number of states and the memo's memory traffic are.
 
 ---
 
@@ -541,8 +561,8 @@ Every step: prototype on an isolated replay first, require bitwise-equal values,
    - its see-ahead bound for 15-card hands via inclusion–exclusion with triple terms (it uses the uncached 4-suit `P_dp` today: 2,042 calls, 20 CPU-s over 4 openings).
 2. Better screening for the exhaustive order (racing a top-20 shortlist with betting bounds), to cut non-winner exhaustive solves (21% of Standard CERT time, mostly near-ties).
 3. A specialised 2-group DP for the two-flush term at 11–14 cards (the see-ahead bound's remaining cost on Standard; ~6% of CERT).
-4. Table-driven flush/run transitions in `dp1_step` (branch removal). ~1.05×.
-5. Erratic in C needs per-type copy counts other than 2 (generalise the flush groups to arbitrary slots per (rank, suit)). Not one of the priority decks.
+4. ~~Table-driven flush/run transitions in `dp1_step`~~: tried in round 8's code search, 0.98–1.08× (9.40). The counting loop's levers are fewer states and memo traffic (section 14).
+5. ~~Erratic in C~~: done in round 8 as `v2e` (section 15). Still missing there: exact modes (`exactK`/`exact2`/CERT need a `.grp` and copy canonicalisation for k copies) and duplicate-keep merging in races.
 
 ---
 
@@ -625,4 +645,71 @@ Every piece of the overlay setting holds up: dropping any one costs time (1.6–
 
 
 **Cleanup (end of round 7).** Removed from `v2.c`: the rejected knobs `RACE_BATCH` (fixed at 2), `RACE_CV=2` and `RACE_CVB`, `RACE_DYN` with its static work assignment, the `cvdump` mode and `LAST_X` (data for 9.30/9.34; recoverable from commit ad20471), the multifidelity prototype (9.34), and a dead variable in `RACE_DUMP`. `CVCHECK` became the `cvcheck` mode, which is now in the regression suite together with control variates through the pool (checked equal to per-batch forks and to 7 threads) and `evalK`. Bugs fixed: `race` printed the previous opening's `se`/`raw`/`nrs` when a race had a single candidate; `evalK` wrote past its buffers for `NEVAL` > 65,536 (now clamped); the overlay showed random advice when it couldn't find `v2` (it now says the solver is missing); `experiments/combined/sim.py`'s `prod` config still had the round-6 settings. Elsewhere: Python tests moved to `tests/` (pinned Erratic group orders instead of an always-true assertion); unused helpers `hypergraph.edge_str` and `symmetry.describe` removed; the round-4d instrumented copy and its data moved to `archive/round4d/`. All earlier golden outputs are unchanged.
+
+
+---
+
+## 14. Round 8 (2026-12-15): kernel speed, specialisation, code search
+
+Every change below leaves every output bit-identical (`tests/regress.sh` diff empty after each step; 0 warnings). Timing tool: `experiments/specialize/kbench.py <reps> <tasks|all> <bin...>` runs fixed-work tasks (exact action, CERT, races at d = 2/3/4 on Standard, Painted, Abandoned, Checkered and Plasma openings) on several binaries, interleaved with rotating order, checks that all binaries print the same output, and reports median times. Idle machine (only the game, Steam and Claude open).
+
+**Result, original (round-7) build vs round-8 build** (3 interleaved repetitions, medians):
+
+| Task | Round 7 | Round 8 | × |
+|---|---|---|---|
+| exact test action, 1 thread | 1.79 s | 1.50 s | 0.84 |
+| CERT, 4 Standard openings | 7.90 s | 6.18 s | 0.78 |
+| race d = 2 / 3 / 4, 14 workers (fixed sample counts) | 0.40 / 1.74 / 4.20 s | 0.23 / 1.04 / 2.52 s | 0.58 / 0.60 / 0.60 |
+| race d = 3, 1 thread | 2.82 s | 0.94 s | 0.33 |
+| Painted race d = 2 / 3, CERT | 0.88 / 3.01 / 25.9 s | 0.59 / 1.67 / 17.2 s | 0.67 / 0.55 / 0.67 |
+| Abandoned / Checkered / Plasma race d = 3 | 0.63 / 2.53 / 3.83 s | 0.54 / 1.91 / 2.09 s | 0.86 / 0.76 / 0.55 |
+
+**Combined time per round** (the section-13 metric; overlay setting `pil5`, both binaries interleaved state by state on the same recorded states, `experiments/specialize/combined.py`; the first 62 rounds of `t2_d3`, the first 40 of `t2_d4`):
+
+| | Round 7 | Round 8 | × | picks |
+|---|---|---|---|---|
+| 3-discard rounds (s/round) | 1.23 | **0.72** | 0.59 | 104/104 the same |
+| 4-discard rounds (s/round) | 5.19 | **4.73** | 0.91 | 72/80 the same, regret −0.012 pts/round (paired evalK) |
+
+At d = 4 the top level mostly runs to the 5 s cap (near-ties), so there the speedup becomes more samples per solve rather than less time; the inner d = 3 and d = 2 states got 0.74× and 0.71×.
+
+**What changed, in order of measured effect** (each measured interleaved against the previous build):
+1. **Suffix memo 2^20 → 2^16 slots** (`SUFCAP`, now overridable with `-D`): 8–14% faster everywhere; 1 thread d = 3 much more (each worker process paid page faults on a 25 MB table). 2^15–2^17 are within noise of 2^16.
+2. **Code search on the counting loop** (below): a further 13–25% (Plasma 25%).
+3. **Lazy top shortlist at d ≥ 3** (`LAZYTOP`, default on, off for Checkered): every keep first gets a cheap union bound `P_ub` (P(U) + Σ_s [P(F_s ∪ U) − P(U)], ≥ the exact `P_see`, and equal to it when no two-flush term exists); exact `P_see(K, m + 5)` is then computed only, in parallel batches, for keeps whose bound can still enter the top 16. Same 16 keeps in the same order (ties by smaller K) as the full sort. Shortlist 0.28–0.31 s → 0.15–0.25 s; races 6–17% faster at d = 3/4. Abandoned was ~5% slower in one run and within noise in the next; Checkered (values ~0.99, bounds prune nothing) keeps the full sort.
+4. **Per-rule, per-category clones of `P_dp1`** (`sufW_t`, `fwd_t`, `dp1_step_t` with RULE, useRank, useStr and the tracked flush as constants; 16 clones picked by a table): 3–13%. The generic `P_dp` got the same treatment (Checkered −2.5%, others neutral).
+5. **Leaf contexts** (`enum_ctx_set`): buffers kept and grown instead of malloc'ed per call; only touched pair/card entries reset (no 64×64 sweeps); 1–6%. Then **a cache of 24 contexts** (`CtxS` slots, `LEAFCACHE`, default on): 64% of builds at d = 4 were repeats of an arm already built (revisited in the next halving round or the re-score); 2–5% at d = 3/4.
+
+**AI code search on the counting loop** (AlphaEvolve-style, with Claude subagents as the mutation operator; `experiments/specialize/evo_eval.py`). Region: from `// ---- P_dp1` to the end of `P_dp1` (HT1 table, `dp1_step_t`, suffix memo, forward sweep). Gates for every candidate: 0 warnings, `dp1check` exactly 0 on Standard, Abandoned, Plasma and Checkered, `catcheck` exactly 0 on Standard and Plasma, and hidden checks against the golden files (exact V1 on 4,000 states, the exact test action). Generation 1: three agents with different briefs (memo/hash engineering, transition function, fewer states), two candidates each; all six passed. Timed (1-thread exact action / 1-thread d = 3 / Painted / Plasma / d = 4): fewer states C1 0.84–0.95×, C2 0.81–0.94× (best on Plasma), memo/hash A1 0.91–0.99×, A2 0.92–0.98×, transition rewrites 0.98–1.08×. Generation 2 merged the winners: **G2b = C1's state merging + A1's memo/tables + C2's Plasma-only tables**, 0.75–0.87× of the round-8 build before it; adopted after the full regression suite. What it does:
+- **bt/bp canonicalisation** (`dp1_tabs`, `D1C0P/D1C0T/D1C1P`): bp (bt) only enters win tests that are monotone in it, so two values that pass the same tests at every remaining rank stay equivalent forever (T(max(b, c)) = T(b) ∪ T(c)); each is mapped to the smallest such value (e.g. RULE 0 bp 10 ≡ 11). Plus pruning of straight runs that can no longer reach 5.
+- **RULE 1 deck-aware tables** (`D1P/D1T`, `D1_sN`, `D1_wN`): the same canonicalisation counting only ranks that still hold enough cards, and run/wheel reachability; they read only ranks below r, which are in the memo key.
+- **Memo key 128 → 64 bits**: (flags, r, rank descriptor) is interned once per call to a small id (`sctx_*`; the id table and the memo are cleared together, so distinct sub-problems never share a key); entries are 16-byte {key, value}, key 0 = empty. The forward table packs generation, index and key into one 64-bit slot and stores states densely.
+Losers are item 9.40. Takeaway: the transition is not the bottleneck; the number of states and memo memory traffic are.
+
+**Ideas examined and not pursued** (with the reason):
+- Per-deck builds and per-discard-count implementations: 9.36.
+- A valid (anytime) betting stopping rule at d = 4: it would stop *later* than the z/ε rule, not sooner. In `t2_d4`, 72 of 98 d = 4 states run to the 5 s cap; the median top-two gap is 0.4 pt with a value SE of 0.22 pt, so the limit is near-ties, not variance. Worth doing only as a guarantee.
+- Control variates inside inner levels: already measured (9.30). Active/variance-adaptive allocation: 9.11 and section 13.
+- Keep ordering in CERT / a learned shortlist ranker: the lazy shortlist removed most of the shortlist cost; the ranker's ceiling (shortlist 8 at the top) cost picks in round 7 (+0.017/+0.090 pts per round).
+
+**Red deck in the overlay** (`overlay/Sources/Solver.swift`): when the deck is Red (rounds start with 4 discards), the overlay passes `ADAPT_EPS=0.003`. Basis: section 13, `pie5` on 4-discard rounds gave identical picks on all 139 states and −6.5% time; on 3-discard rounds it cost picks, so other decks keep 0.001. Not re-measured with the round-8 build.
+
+---
+
+## 15. Round 8: Erratic deck (`v2e`)
+
+**Rules that change.** An Erratic deck is 52 independent uniform cards, so card types repeat (seeds 0–2: up to 4 copies of a type, up to 8 cards of a rank). New hands become possible: Five of a Kind and Flush Five (they contain four of a kind, which already wins, so no new minimal winning sets) and **Flush House** (three of a rank and two of another, all one suit; (140 + chips) × 14 ≥ 2,128, always wins). Flush House *is* new: e.g. 4♠4♠4♠2♠2♠ wins although neither its full house (3·4 + 2·2 < 35) nor its flush (chip sum 16 < 40) does. Everything else (flush = top-5 chip sum with repeated ranks counted per card, straights on distinct ranks, rank hands on counts) is unchanged.
+
+**Pieces** (all separate from the normal build; `erratic/build.sh` builds them):
+- `erratic/mkprob.c`: builds the `.prob` for any multiset deck or pile (≤ 64 cards): all type multisets of ≤ 5 cards scored by a port of `rules.evaluate`, minimal winners kept, expanded to physical copies. Header rule 3. ~0.1 s per deck. `erratic/test_mkprob.py` checks it against the Python ground truth (seeds 0–2: identical type and physical edge sets; 1,487–2,543 type edges, 11,636–19,123 physical).
+- `v2e` = `v2.c` with `-DERRATIC`: `RSM[r][s]` masks of all copies of a type; `P_dp1` counts per (rank, suit) (it already weighted e of rS group cards by C(rS, e)); its state gains 3 bits (suited triple seen, ranks with a suited pair 0–2) in the free top of the 32-bit key, so the forward table and the memo use 32 state bits (`H1KB`); the memo's rank descriptor widens to 14 bits per rank. `erratic/kernels.h`: a count-based generic DP `P_dp_err` (with Flush House) and a category memo with 256-bit keys (`catP_err`). The two-flush shortcuts that assume one card per (rank, suit) (`pair_direct`, the cached `catP2`) fall back to the generic DP, and the Abandoned shortcut (`NT == 40` ⇒ no straights) is off (a pile can hold 40 cards).
+- **Zero cost to the other decks:** every hook is `#ifdef ERRATIC` or a macro that expands to the old text; `otool -tV v2` is byte-identical with and without the Erratic code, and the golden outputs are unchanged.
+
+**Validation** (`tests/regress.sh` section 9, golden files `erratic_*`): generator vs Python; `validate` (DP vs DFS over the physical edges, i.e. the ground truth), `catcheck` and `dp1check` exactly 0 on the seed-0 deck and on a 38-card mid-round pile; a fixed race. Mutation check: with the Flush House win removed, `validate` fails on seeds 0 and 2 (|DP − DFS| ≈ 3e-6), so the tests do exercise it.
+
+**Speed and values** (overlay setting, 3 random openings per deck, 3 discards): seeds 0/1/2 take 0.4–1.1 s per opening (one near-tie ran to 4.9 s), Standard 0.2–0.7 s. Win chances are high: 0.93–0.99 at 3 discards (duplicates make quads and full houses easy).
+
+**Overlay** (`Solver.swift`): Erratic builds the problem from hand + draw pile at every scan (the minimal winning sets of a sub-multiset are exactly the full deck's sets that fit in it, so no memory of the starting deck is needed), writes it once per distinct pile to the temporary directory with `erratic/mkprob`, and solves with `v2e`. It needs the draw pile (hover the deck), as for every deck. `Prob.index` now holds a list of copies per (rank, suit).
+
+**Not done:** exact modes for Erratic (`exactK`, `exact2`, CERT need a `.grp`; with no suit symmetry, the useful group is copy permutations, i.e. `copy_canon` generalised to k copies); merging keeps that differ only in which copy is kept (correct today, just repeated work); per-deck win-rate tables for Erratic (each run has its own deck, so only a distribution over decks makes sense).
 

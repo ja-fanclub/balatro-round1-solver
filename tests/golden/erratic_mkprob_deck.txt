@@ -1,0 +1,1 @@
+mkprob: 52 cards, 30 types, 1487 minimal type edges, 14500 physical edges

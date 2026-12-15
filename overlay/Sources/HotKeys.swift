@@ -43,6 +43,28 @@ final class HotKeys {
         return status == noErr
     }
 
+    /// Removes every registered hotkey (before registering a changed set).
+    static func unregisterAll() {
+        for r in refs { UnregisterEventHotKey(r) }
+        refs = []
+        handlers = [:]
+    }
+
+    /// The key's name in `parse` syntax ("s", "f8", "space"), or nil for keys hotkeys don't support.
+    static func name(forKeyCode code: UInt32) -> String? {
+        keyCodes.filter { $0.value == code }.map(\.key).min { $0.count < $1.count }   // "esc" over "escape"
+    }
+
+    /// "ctrl+opt+shift+q" -> "⌃⌥⇧Q".
+    static func symbols(_ s: String) -> String {
+        let parts = s.lowercased().split(separator: "+").map(String.init)
+        let mods: [(String, [String])] = [("⌃", ["ctrl", "control"]), ("⌥", ["opt", "option", "alt"]),
+                                          ("⇧", ["shift"]), ("⌘", ["cmd", "command"])]
+        let prefix = mods.filter { m in parts.contains { m.1.contains($0) } }.map(\.0).joined()
+        let key = parts.last { p in !mods.contains { $0.1.contains(p) } } ?? ""
+        return prefix + key.uppercased()
+    }
+
     private static func installIfNeeded() {
         guard !installed else { return }
         installed = true

@@ -41,6 +41,9 @@ static double now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); 
 
 static int NT, NE, RULE;                 // RULE 0: target 300; RULE 1: Plasma
 static int byRS[15][4];
+#ifdef ERRATIC
+static u64 RSM[15][4];                     // Erratic (v2e): mask of all copies of type (rank, suit)
+#endif
 // Flush groups as suit masks. One group per suit, except Checkered (.prob rule 2): its second copies of S and H
 // sit in the C and D slots, so the groups are {0,2} and {1,3}. All flush logic counts cards per group.
 static int GROUPS = 0, NGRP = 4, GM[4] = {1, 2, 4, 8};
@@ -55,10 +58,18 @@ static int pc(u64 x){ return __builtin_popcountll(x); }
 static void load(const char *path){
     FILE *f = fopen(path, "r"); if (!f){ perror(path); exit(1); }
     if (fscanf(f, "%d %d %d", &NT, &NE, &RULE) != 3) exit(1);
+#ifdef ERRATIC
+    if (RULE != 3){ fprintf(stderr, "v2e reads Erratic problems only (rule 3, from erratic/mkprob)\n"); exit(1); }
+    RULE = 0;
+#endif
     if (RULE == 2){ RULE = 0; GROUPS = 1; NGRP = 2; GM[0] = 5; GM[1] = 10; GM[2] = GM[3] = 0; }
     memset(byRS, -1, sizeof byRS);
     for (int i = 0; i < NT; i++){ int r, s, c; if (fscanf(f, "%d %d %d", &r, &s, &c) != 3) exit(1);
-        byRS[r][s] = i; }
+        byRS[r][s] = i;
+#ifdef ERRATIC
+        RSM[r][s] |= 1ULL << i;
+#endif
+        }
     { int k = 0; NIB = 1;
       for (int r = 2; r <= 14; r++){ int any = 0; for (int s = 0; s < 4; s++) if (byRS[r][s] >= 0) any = 1;
           RSH[r] = any ? 4 * k : -1;
@@ -66,6 +77,14 @@ static void load(const char *path){
           k += any; } }
     for (int i = 0; i < NT; i++) for (int g = 0; g < 4; g++) for (int r = 2; r <= 14; r++) for (int s = 0; s < 4; s++)
         if (byRS[r][s] == i && (GM[g] >> s & 1)) SMASK[g] |= 1ULL << i;
+#ifdef ERRATIC
+    // Multiset deck: no nibble layout, no byRS; flush groups are the suits (masks of all their copies).
+    memset(byRS, -1, sizeof byRS); NIB = 0;
+    for (int s = 0; s < 4; s++){ SMASK[s] = 0; for (int r = 2; r <= 14; r++) SMASK[s] |= RSM[r][s]; }
+    for (int r = 2; r <= 14; r++){ int t = 0; for (int s = 0; s < 4; s++){ t += pc(RSM[r][s]);
+        if (pc(RSM[r][s]) > 7){ fprintf(stderr, "v2e: more than 7 copies of one card\n"); exit(1); } }
+        if (t > 15){ fprintf(stderr, "v2e: more than 15 cards of one rank\n"); exit(1); } }
+#endif
     E = malloc(NE * sizeof(u64));
     for (int i = 0; i < NE; i++) if (fscanf(f, "%" SCNu64, &E[i]) != 1) exit(1);
     EL = E; NEL = NE;
@@ -110,9 +129,8 @@ static int Ncur;
 long long dp_states = 0;
 
 static int CAT = 0x3f;            // bits 0-3: flush/SF in suit s; bit 4: rank hands (FH, quads, trips, two pair); bit 5: straights
-static double P_dp(u64 K, int m){
+static inline __attribute__((always_inline)) double P_dp_t(const int RU, const int useRank, const int useStr, u64 K, int m){
     if (m > Ncur) return 0;
-    const int useRank = CAT >> 4 & 1, useStr = CAT >> 5 & 1;
     int kmask[15] = {0}, rmask[15] = {0};
     for (int r = 2; r <= 14; r++) for (int s = 0; s < 4; s++){ int t = byRS[r][s]; if (t < 0) continue;
         if (K >> t & 1) kmask[r] |= 1 << s; else if (Rm >> t & 1) rmask[r] |= 1 << s; }
@@ -151,7 +169,7 @@ static double P_dp(u64 K, int m){
                 if (k <= left){
                     St ns = st; ns.drawn += k;
                     int pres = kmask[r] | sub, c = pc(kmask[r]) + k, won = 0;
-                    if (RULE == 0){
+                    if (RU == 0){
                         if (useRank){
                         if (c >= 4) won = 1;
                         if (c >= 3 && ns.bp && 3*ch + 2*ns.bp >= 35) won = 1;
@@ -196,7 +214,7 @@ static double P_dp(u64 K, int m){
                             for (int s = 0; s < 4; s++){
                                 int fut = Kb[s][r] + (rem < Rb[s][r] ? rem : Rb[s][r]);
                                 if (!(CAT >> s & 1)) continue;
-                                if (RULE == 0){
+                                if (RU == 0){
                                     if (ns.cnt[s] < 5 && ns.cnt[s] + fut < 5){ ns.cnt[s] = 5; }
                                     if (ns.cnt[s] < 5 && ns.sum[s] < 63){
                                         int need = 5 - ns.cnt[s];
@@ -208,7 +226,7 @@ static double P_dp(u64 K, int m){
                                     if (ns.run[s] + fut < (ns.hA[s] ? 4 : 5)) ns.run[s] = 0;   // A-low needs only 4 more
                                 } else if (ns.cnt[s] + fut < 5) ns.cnt[s] = 5;
                             }
-                            if (RULE == 0){
+                            if (RU == 0){
                                 if (r <= 8) ns.grun = 0;
                                 if (ns.bp && 3*cf + 2*ns.bp < 35) ns.bp = 0;
                                 if (ns.bt && 3*ns.bt + 2*cf < 35) ns.bt = 0;
@@ -228,32 +246,99 @@ static double P_dp(u64 K, int m){
     }
     return win / binom(Ncur, m);
 }
+// Round 8: one clone per (RULE, rank hands tracked, straights tracked), constants folded.
+#define PDP_CLONE(RU, UR, US) static double P_dp_##RU##UR##US(u64 K, int m){ return P_dp_t(RU, UR, US, K, m); }
+PDP_CLONE(0,0,0) PDP_CLONE(0,0,1) PDP_CLONE(0,1,0) PDP_CLONE(0,1,1) PDP_CLONE(1,0,0) PDP_CLONE(1,0,1) PDP_CLONE(1,1,0) PDP_CLONE(1,1,1)
+#ifdef ERRATIC
+static double P_dp_err(u64 K, int m);
+#endif
+static double P_dp(u64 K, int m){
+#ifdef ERRATIC
+    return P_dp_err(K, m);
+#endif
+    static double (*const T[2][4])(u64, int) = {{P_dp_000, P_dp_001, P_dp_010, P_dp_011}, {P_dp_100, P_dp_101, P_dp_110, P_dp_111}};
+    return T[RULE != 0][(CAT >> 4 & 1) * 2 + (CAT >> 5 & 1)](K, m); }
 
 
 // ---- P_dp1: same DP as P_dp, specialised for at most one explicitly tracked suit (all cached categories).
 // State packed in 29 bits: drawn 4 | grun 3 | anyA 1 | bt 4 | bp 4 | cnt 3 | sum 6 | run 3 | hA 1.
+// Hash table: one 64-bit slot per probe (generation 17 | dense index 18 | key 29); states live densely in key/val
+// in insertion order, so the sweep reads them sequentially (same order as the old slot list: bit-identical sums).
 #define H1CAP (1 << 18)
-typedef struct { uint32_t key[H1CAP]; double val[H1CAP]; uint32_t stamp[H1CAP]; int list[H1CAP]; int n; uint32_t gen; } HT1;
+#ifdef ERRATIC                                 // Erratic: 3 more state bits (Flush House), so 32-bit keys
+#define H1KB 32
+#define H1GENSH 50
+#else
+#define H1KB 29
+#define H1GENSH 47
+#endif
+typedef struct { uint64_t slot[H1CAP]; uint32_t key[H1CAP]; double val[H1CAP]; int n; uint32_t gen; } HT1;
 static HT1 H1A, H1B; static unsigned H1MASK;
-static inline void h1_reset(HT1 *h){ h->n = 0; if (++h->gen == 0){ memset(h->stamp, 0, sizeof h->stamp); h->gen = 1; } }
+static inline void h1_reset(HT1 *h){ h->n = 0; if (++h->gen >= (1u << (64 - H1GENSH))){ memset(h->slot, 0, sizeof h->slot); h->gen = 1; } }
 static inline void h1_add(HT1 *h, uint32_t k, double v){
     unsigned i = (unsigned)((k * 0x9E3779B1u) >> 12) & H1MASK;
-    while (h->stamp[i] == h->gen){ if (h->key[i] == k){ h->val[i] += v; return; } i = (i + 1) & H1MASK; }
-    h->stamp[i] = h->gen; h->key[i] = k; h->val[i] = v; h->list[h->n++] = i;
+    const uint64_t want = (uint64_t)h->gen << H1GENSH | k;
+    for (;;){
+        uint64_t t = h->slot[i] ^ want;
+        if (t >> H1GENSH) break;                                   // empty (older generation)
+        if (!(t & ((1ULL << H1KB) - 1))){ h->val[(unsigned)(t >> H1KB) & (H1CAP - 1)] += v; return; }
+        i = (i + 1) & H1MASK;
+    }
+    int n = h->n++;
+    h->slot[i] = want | (uint64_t)n << H1KB; h->key[n] = k; h->val[n] = v;
     if (h->n > (int)(H1MASK + 1) * 3 / 4){ fprintf(stderr, "hash1 table full\n"); exit(2); }
 }
 #define PK1(dr,gr,aA,bt,bp,cn,su,ru,ha) ((uint32_t)(dr) | (uint32_t)(gr) << 4 | (uint32_t)(aA) << 7 | (uint32_t)(bt) << 8 | (uint32_t)(bp) << 12 | (uint32_t)(cn) << 16 | (uint32_t)(su) << 19 | (uint32_t)(ru) << 25 | (uint32_t)(ha) << 28)
 // Per-call context of P_dp1 (indexed by rank), shared by the forward sweep and the suffix memo.
 static int D1_ch[16], D1_cf[16], D1_kr[16], D1_kS[16], D1_rS[16], D1_aO[16], D1_Kb[16], D1_Rb[16], D1_Rall[16];
 static int D1_useRank, D1_useStr, D1_sx, D1_flags; static u128 D1_desc[16];
+// Canonical bt/bp after rank r (future ranks 2..r-1), deck-independent. bp (bt) only ever enters a win test that is
+// monotone in it, per future rank q: RULE 0 trips at q win iff 3*chip(q)+2*bp >= 35, pair at q wins iff
+// 3*bt+2*chip(q) >= 35; RULE 1 pair at q wins iff bp+chip(q) >= 14 (and trips with any bp != 0, any pair with any
+// bt != 0). Let T(b) = set of future ranks where b passes. T(max(b,c)) = T(b) u T(c) (monotone), so two values
+// with the same T over the remaining ranks stay equivalent forever: map b to the smallest b' with T(b') = T(b)
+// (0 when T is empty; RULE 1 bp keeps b' >= 1 since bp != 0 itself matters). E.g. RULE 0 bp 10 == bp 11.
+static unsigned char D1C0P[16][16], D1C0T[16][16], D1C1P[16][16];
+static void dp1_tabs(void){
+    static int done = 0; if (done) return; done = 1;
+    for (int r = 0; r < 16; r++){
+        unsigned pm[16], tm[16], qm[16];
+        for (int b = 0; b < 16; b++){
+            pm[b] = tm[b] = qm[b] = 0;
+            if (b) for (int q = 2; q < r && q <= 14; q++){ int c = chipOf(q);
+                if (3*c + 2*b >= 35) pm[b] |= 1u << q;
+                if (3*b + 2*c >= 35) tm[b] |= 1u << q;
+                if (b + c >= 14) qm[b] |= 1u << q; }
+        }
+        for (int b = 0; b < 16; b++){
+            D1C0P[r][b] = (unsigned char)(!pm[b] ? 0 : (b > 1 && pm[b-1] == pm[b]) ? D1C0P[r][b-1] : b);
+            D1C0T[r][b] = (unsigned char)(!tm[b] ? 0 : (b > 1 && tm[b-1] == tm[b]) ? D1C0T[r][b-1] : b);
+            D1C1P[r][b] = (unsigned char)(!b ? 0 : (b > 1 && qm[b-1] == qm[b]) ? D1C1P[r][b-1] : b);
+        }
+    }
+}
+// RULE 1 per-call tables, indexed by the rank r just processed (they look only at ranks < r, all of which are in the
+// memo key D1_desc[r] / D1_flags, so canonical keys stay valid across calls).
+//  D1P/D1T[r][b]: canonical bp/bt. RULE 1 tests per future rank q: pair at q with bp+chip(q) >= 14, trips at q with
+//    bp != 0, pair at q with bt != 0, counted only if q holds enough cards (kept + deck). T(b) = set of tests b passes;
+//    T monotone, so map b to the smallest b' with T(b') = T(b) (0 when empty).
+//  D1_sN[r][j]: ranks r-1..r-j all hold a card (and are >= 2) ? number of them with no kept card : 99.
+//  D1_wN[r]: same for ranks min(r-1,5)..2 (wheel).
+static unsigned char D1P[16][16], D1T[16][16], D1_sN[16][6], D1_wN[16];
 // One transition at rank r: state key (drawn field = cards drawn so far), e cards of the tracked group and kk
 // other cards drawn at r, m draws in total. Returns 1 = won, -1 = dead (can't complete), 0 = new state in *nk.
-static inline __attribute__((always_inline)) int dp1_step(int r, uint32_t key, int e, int kk, int m, uint32_t *nk){
-    const int ch = D1_ch[r], cf = D1_cf[r], useRank = D1_useRank, useStr = D1_useStr, sx = D1_sx;
+// Round 8: written over constant (RU = RULE, useRank, useStr, sx >= 0) so that each of the specialised clones of
+// sufW and the forward sweep below compiles to straight-line code for its category and deck rule.
+static inline __attribute__((always_inline)) int dp1_step_t(const int RU, const int useRank, const int useStr, const int sxOn,
+                                                         int r, uint32_t key, int e, int kk, int m, uint32_t *nk){
+    const int ch = D1_ch[r], cf = D1_cf[r], sx = sxOn ? 0 : -1;
     int k = e + kk, nd = (int)(key & 15) + k, c = D1_kr[r] + k, won = 0, pres = D1_kS[r] + e;
     int gr = key >> 4 & 7, aA = key >> 7 & 1, bt = key >> 8 & 15, bp = key >> 12 & 15;
     int cnt = key >> 16 & 7, sum = key >> 19 & 63, run = key >> 25 & 7, hA = key >> 28 & 1;
-    if (RULE == 0){
+#ifdef ERRATIC
+    int ft = key >> 29 & 1, fp = key >> 30 & 3;     // Flush House: suited triple seen, ranks with a suited pair (0-2)
+#endif
+    if (RU == 0){
         if (useRank){
             if (c >= 4) won = 1;
             if (c >= 3 && bp && 3*ch + 2*bp >= 35) won = 1;
@@ -271,6 +356,9 @@ static inline __attribute__((always_inline)) int dp1_step(int r, uint32_t key, i
                 if (r <= 9){ run++; if (run >= 5) won = 1; }
                 if (r == 14) hA = 1;
                 if (r == 2 && run >= 4 && hA) won = 1;
+#ifdef ERRATIC
+                if (pres >= 2){ if (fp < 2) fp++; if (pres >= 3) ft = 1; if (ft && fp >= 2) won = 1; }
+#endif
             } else if (r <= 9) run = 0;
         }
     } else {
@@ -294,7 +382,7 @@ static inline __attribute__((always_inline)) int dp1_step(int r, uint32_t key, i
     if (!(rem <= D1_Rall[r] && r > 2)) return -1;
     if (sx >= 0){
         int fut = D1_Kb[r] + (rem < D1_Rb[r] ? rem : D1_Rb[r]);
-        if (RULE == 0){
+        if (RU == 0){
             if (cnt < 5 && cnt + fut < 5) cnt = 5;
             if (cnt < 5 && sum < 63){
                 int need = 5 - cnt;
@@ -306,102 +394,218 @@ static inline __attribute__((always_inline)) int dp1_step(int r, uint32_t key, i
             if (run + fut < (hA ? 4 : 5)) run = 0;
         } else if (cnt + fut < 5) cnt = 5;
     }
-    if (RULE == 0){
-        if (r <= 8) gr = 0;
-        if (bp && 3*cf + 2*bp < 35) bp = 0;
-        if (bt && 3*bt + 2*cf < 35) bt = 0;
+    if (RU == 0){
+        // Straights count only ranks >= 8; gr can still reach 5 only if gr + (r-8) >= 5. Otherwise the current run
+        // can never win, and neither can gr = 0 (it would need 5 more ranks), so they agree on every future: gr = 0.
+        if (r <= 8 || gr + r - 8 < 5) gr = 0;
+        if (useRank){ bp = D1C0P[r][bp]; bt = D1C0T[r][bt]; }     // subsumes the old cf zeroing (T empty)
+    } else {
+        // RULE 1 (C2): deck-aware tables built per call in P_dp1 (they read only ranks < r, all in the memo key).
+        if (useRank){ bp = D1P[r][bp]; bt = D1T[r][bt]; }
+        if (useStr){
+            // aA only feeds the wheel (rank 2 with gr >= 4): needs ranks min(r-1,5)..2 present and affordable, and for
+            // r <= 5 the current run itself must reach length 4 at rank 2.
+            if (aA && !(D1_wN[r] <= rem && (r > 5 || gr + r - 2 >= 4))) aA = 0;
+            // gr matters only if the current run can still win: straight (sN) or, for r <= 5, the wheel (aA kept above).
+            if (gr && D1_sN[r][5 - gr] > rem && !(aA && r <= 5)) gr = 0;
+        }
     }
+#ifdef ERRATIC
+    *nk = PK1(nd, gr, aA, bt, bp, cnt, sum, run, hA) | (uint32_t)ft << 29 | (uint32_t)fp << 30; return 0;
+#else
     *nk = PK1(nd, gr, aA, bt, bp, cnt, sum, run, hA); return 0;
+#endif
 }
 // Suffix memo (categories that track ranks, i.e. Rall is rank-local). W(r, state, left) = number of ways to draw
 // `left` more cards from ranks <= r that win, starting at rank r in `state`. It depends only on the state, left,
 // and the per-rank card counts at ranks <= r (D1_desc[r]: kept, kept in group, group deck, other deck; 10 bits
 // per rank), so it is shared across calls. Integer counts: bit-identical to the forward sweep (see section 3).
+// The context (D1_flags, r, D1_desc[r]) is interned once per P_dp1 call to a small id (exact: distinct contexts
+// get distinct ids; the id table and the memo are cleared together), so the memo key is 64 bits:
+// id << 29 | state | left, and an entry {key, val} is one 16-byte record (key 0 = empty, ids start at 1).
 static int SUFCUT = 8;                              // env SUFCUT: memo below this rank (0 = off)
-#define SUFCAP (1 << 20)                  // 25 MB; larger tables cost page faults in short-lived workers
-static u128 *skey; static double *sval; static unsigned char *sused; static int sfill = 0;
+#ifndef SUFCAP
+#define SUFCAP (1 << 16)                  // round 8: 2^16 measured 8-14% faster than 2^20 (fewer cache misses and page faults)
+#endif
+#define SCTXCAP (1 << 15)
+typedef struct { u64 key; double val; } SufE;
+static SufE *smemo; static int sfill = 0;
+static u128 sctx_key[SCTXCAP]; static uint32_t sctx_id[SCTXCAP]; static uint32_t sctx_n = 0; static u64 D1_ctx[16];
 long long suf_calls = 0, suf_miss = 0;
-static double sufW(int r, uint32_t st, int left){
-    u128 key = (u128)(st | (uint32_t)left) | ((u128)r << 29) | ((u128)D1_flags << 33) | ((u128)D1_desc[r] << 40);
-    u64 x = (u64)key * 0x9E3779B97F4A7C15ULL ^ (u64)(key >> 64) * 0xD6E8FEB86659FD93ULL; unsigned h = (unsigned)(x >> 40) & (SUFCAP - 1);
+static inline __attribute__((always_inline)) double sufW_t(const int RU, const int UR, const int US, const int SX,
+                                                          double (*self)(int, uint32_t, int), int r, uint32_t st, int left){
+    const u64 key = D1_ctx[r] | st | (uint32_t)left;
+    const unsigned h = (unsigned)((key * 0x9E3779B97F4A7C15ULL) >> 40) & (SUFCAP - 1);
     suf_calls++;
-    for (unsigned i = h; sused[i]; i = (i + 1) & (SUFCAP - 1)) if (skey[i] == key) return sval[i];
+    for (unsigned i = h; smemo[i].key; i = (i + 1) & (SUFCAP - 1)) if (smemo[i].key == key) return smemo[i].val;
     suf_miss++;
     double tot = 0; const int rS = D1_rS[r], aO = D1_aO[r];
     for (int e = rS; e >= 0; e--) for (int kk = 0; kk <= aO; kk++){
         int k = e + kk; if (k > left) break;
         double wk = aO ? Cb[aO][kk] : 1; if (rS > 1) wk *= Cb[rS][e];
-        uint32_t nk; int sres = dp1_step(r, st, e, kk, left, &nk);
+        uint32_t nk; int sres = dp1_step_t(RU, UR, US, SX, r, st, e, kk, left, &nk);
         if (sres > 0) tot += wk * binom(D1_Rall[r], left - k);
-        else if (sres == 0) tot += wk * sufW(r - 1, nk & ~15u, left - k);
+        else if (sres == 0) tot += wk * self(r - 1, nk & ~15u, left - k);
     }
-    if (sfill > SUFCAP * 0.7){ memset(sused, 0, SUFCAP); sfill = 0; }
-    unsigned i = h; while (sused[i]) i = (i + 1) & (SUFCAP - 1);
-    sused[i] = 1; skey[i] = key; sval[i] = tot; sfill++;
+    if (sfill > SUFCAP * 0.7){ memset(smemo, 0, SUFCAP * sizeof *smemo); sfill = 0; }
+    unsigned i = h; while (smemo[i].key) i = (i + 1) & (SUFCAP - 1);
+    smemo[i].key = key; smemo[i].val = tot; sfill++;
     return tot;
 }
-static double P_dp1(u64 K, int m){
-    if (m > Ncur) return 0;
-    const int useRank = CAT >> 4 & 1, useStr = CAT >> 5 & 1;
-    const int sx = (CAT & 15) ? __builtin_ctz(CAT & 15) : -1, EXP = sx >= 0 ? GM[sx] : 0;   // EXP: suits of the tracked group
-    int kmask[15] = {0}, rmask[15] = {0};
-    for (int r = 2; r <= 14; r++) for (int s = 0; s < 4; s++){ int t = byRS[r][s]; if (t < 0) continue;
-        if (K >> t & 1) kmask[r] |= 1 << s; else if (Rm >> t & 1) rmask[r] |= 1 << s; }
-    int *Kb = D1_Kb, *Rb = D1_Rb, *Rall = D1_Rall;
-    Kb[2] = Rb[2] = 0; Rall[2] = 0;
-    for (int r = 3; r <= 15; r++){
-        Kb[r] = Kb[r-1] + pc(kmask[r-1] & EXP); Rb[r] = Rb[r-1] + pc(rmask[r-1] & EXP);
-        Rall[r] = Rall[r-1] + pc(rmask[r-1]); }
-    int othersCount = (CAT & 0x30) != 0;
-    if (!othersCount){
-        int other = 0; for (int r = 2; r <= 14; r++) other += pc(rmask[r] & ~EXP);
-        for (int r = 2; r <= 15; r++) Rall[r] = other + Rb[r];
-    }
-    D1_useRank = useRank; D1_useStr = useStr; D1_sx = sx;
-    for (int r = 2; r <= 14; r++){
-        D1_ch[r] = chipOf(r); D1_cf[r] = r > 2 ? chipOf(r-1) : 0;
-        D1_kr[r] = pc(kmask[r]); D1_kS[r] = pc(kmask[r] & EXP);    // kept cards (all, of the group) at r
-        D1_rS[r] = pc(rmask[r] & EXP);                            // group deck cards available at r (0-2)
-        D1_aO[r] = othersCount ? pc(rmask[r] & ~EXP) : 0; }
-    int cut = (othersCount && SUFCUT >= 2) ? SUFCUT : 1;      // ranks >= cut+1 forward; rank cut and below: memo
-    if (cut > 1){
-        if (!skey){ skey = malloc(SUFCAP * sizeof(u128)); sval = malloc(SUFCAP * sizeof(double)); sused = calloc(SUFCAP, 1); }
-        D1_flags = useRank | useStr << 1 | (sx >= 0) << 2 | RULE << 3;
-        u128 d = 0; for (int r = 2; r <= cut; r++){             // <= 80 bits (cut <= 9)
-            d |= (u128)(D1_kr[r] | D1_kS[r] << 3 | D1_rS[r] << 5 | D1_aO[r] << 7) << (10 * (r - 2)); D1_desc[r] = d; }
-    }
-    HT1 *cur = &H1A, *nxt = &H1B; h1_reset(cur); h1_reset(nxt);
-    H1MASK = m <= 5 ? (1 << 13) - 1 : (m <= 7 ? (1 << 16) - 1 : H1CAP - 1);
-    h1_add(cur, 0, 1.0);
-    double win = 0;
+// Forward sweep over ranks 14 .. cut+1 (one clone per category and rule, like sufW).
+static inline __attribute__((always_inline)) double fwd_t(const int RU, const int UR, const int US, const int SX,
+                                                        HT1 **pcur, HT1 **pnxt, int m, int cut){
+    HT1 *cur = *pcur, *nxt = *pnxt; double win = 0; const int *Rall = D1_Rall;
     for (int r = 14; r > (cut > 1 ? cut : 1); r--){
-        const int rS = D1_rS[r], aO = D1_aO[r];
-        for (int it = 0; it < cur->n; it++){
-            int slot = cur->list[it]; double w = cur->val[slot]; uint32_t key = cur->key[slot];
+        const int rS = D1_rS[r], aO = D1_aO[r], n = cur->n;
+        const uint32_t *ck = cur->key; const double *cv = cur->val;
+        for (int it = 0; it < n; it++){
+            double w = cv[it]; uint32_t key = ck[it];
             int left = m - (int)(key & 15);
             for (int e = rS; e >= 0; e--){                          // e: explicit cards drawn (0-2)
                 for (int kk = 0; kk <= aO; kk++){
                     int k = e + kk; if (k > left) break;
                     double wk = aO ? w * Cb[aO][kk] : w;
                     if (rS > 1) wk *= Cb[rS][e];
-                    uint32_t nk; int sres = dp1_step(r, key, e, kk, m, &nk);
+                    uint32_t nk; int sres = dp1_step_t(RU, UR, US, SX, r, key, e, kk, m, &nk);
                     if (sres > 0) win += wk * binom(Rall[r], left - k);
                     else if (sres == 0) h1_add(nxt, nk, wk);
                 }
             }
         }
-        dp_states += cur->n;
+        dp_states += n;
         HT1 *t = cur; cur = nxt; nxt = t; h1_reset(nxt);
     }
-    if (cut > 1) for (int it = 0; it < cur->n; it++){                // states entering rank `cut`
-        int slot = cur->list[it]; uint32_t key = cur->key[slot];
-        win += cur->val[slot] * sufW(cut, key & ~15u, m - (int)(key & 15)); }
+    *pcur = cur; *pnxt = nxt; return win;
+}
+typedef double (*SufFn)(int, uint32_t, int);
+typedef double (*FwdFn)(HT1 **, HT1 **, int, int);
+#define DP1_CLONE(RU, UR, US, SX) \
+    static double sufW_##RU##UR##US##SX(int r, uint32_t st, int left){ return sufW_t(RU, UR, US, SX, sufW_##RU##UR##US##SX, r, st, left); } \
+    static double fwd_##RU##UR##US##SX(HT1 **a, HT1 **b, int m, int cut){ return fwd_t(RU, UR, US, SX, a, b, m, cut); }
+#define DP1_CLONES(RU) DP1_CLONE(RU,0,0,0) DP1_CLONE(RU,0,0,1) DP1_CLONE(RU,0,1,0) DP1_CLONE(RU,0,1,1) \
+                       DP1_CLONE(RU,1,0,0) DP1_CLONE(RU,1,0,1) DP1_CLONE(RU,1,1,0) DP1_CLONE(RU,1,1,1)
+DP1_CLONES(0) DP1_CLONES(1)
+#define DP1_ROW(RU) {sufW_##RU##000, sufW_##RU##001, sufW_##RU##010, sufW_##RU##011, sufW_##RU##100, sufW_##RU##101, sufW_##RU##110, sufW_##RU##111}
+#define DP1_FROW(RU) {fwd_##RU##000, fwd_##RU##001, fwd_##RU##010, fwd_##RU##011, fwd_##RU##100, fwd_##RU##101, fwd_##RU##110, fwd_##RU##111}
+static const SufFn SUF_TAB[2][8] = {DP1_ROW(0), DP1_ROW(1)};
+static const FwdFn FWD_TAB[2][8] = {DP1_FROW(0), DP1_FROW(1)};
+static double P_dp1(u64 K, int m){
+    if (m > Ncur) return 0;
+    dp1_tabs();
+    const int useRank = CAT >> 4 & 1, useStr = CAT >> 5 & 1;
+    const int sx = (CAT & 15) ? __builtin_ctz(CAT & 15) : -1, EXP = sx >= 0 ? GM[sx] : 0;   // EXP: suits of the tracked group
+#ifdef ERRATIC
+    // Per rank: kept (all, of the group), deck (all, of the group, other suits), from the copy masks.
+    int eKA[15] = {0}, eKE[15] = {0}, eRA[15] = {0}, eRE[15] = {0};
+    for (int r = 2; r <= 14; r++) for (int s = 0; s < 4; s++){ int k = pc(K & RSM[r][s]), d = pc(Rm & ~K & RSM[r][s]);
+        eKA[r] += k; eRA[r] += d; if (EXP >> s & 1){ eKE[r] += k; eRE[r] += d; } }
+#define D1KA(r) eKA[r]
+#define D1KE(r) eKE[r]
+#define D1RA(r) eRA[r]
+#define D1RE(r) eRE[r]
+#define D1RO(r) (eRA[r] - eRE[r])
+#else
+    int kmask[15] = {0}, rmask[15] = {0};
+    for (int r = 2; r <= 14; r++) for (int s = 0; s < 4; s++){ int t = byRS[r][s]; if (t < 0) continue;
+        if (K >> t & 1) kmask[r] |= 1 << s; else if (Rm >> t & 1) rmask[r] |= 1 << s; }
+#define D1KA(r) pc(kmask[r])
+#define D1KE(r) pc(kmask[r] & EXP)
+#define D1RA(r) pc(rmask[r])
+#define D1RE(r) pc(rmask[r] & EXP)
+#define D1RO(r) pc(rmask[r] & ~EXP)
+#endif
+    int *Kb = D1_Kb, *Rb = D1_Rb, *Rall = D1_Rall;
+    Kb[2] = Rb[2] = 0; Rall[2] = 0;
+    for (int r = 3; r <= 15; r++){
+        Kb[r] = Kb[r-1] + D1KE(r-1); Rb[r] = Rb[r-1] + D1RE(r-1);
+        Rall[r] = Rall[r-1] + D1RA(r-1); }
+    int othersCount = (CAT & 0x30) != 0;
+    if (!othersCount){
+        int other = 0; for (int r = 2; r <= 14; r++) other += D1RO(r);
+        for (int r = 2; r <= 15; r++) Rall[r] = other + Rb[r];
+    }
+    D1_useRank = useRank; D1_useStr = useStr; D1_sx = sx;
+    for (int r = 2; r <= 14; r++){
+        D1_ch[r] = chipOf(r); D1_cf[r] = r > 2 ? chipOf(r-1) : 0;
+        D1_kr[r] = D1KA(r); D1_kS[r] = D1KE(r);    // kept cards (all, of the group) at r
+        D1_rS[r] = D1RE(r);                            // group deck cards available at r (0-2; Erratic 0-7)
+        D1_aO[r] = othersCount ? D1RO(r) : 0; }
+#undef D1KA
+#undef D1KE
+#undef D1RA
+#undef D1RE
+#undef D1RO
+    if (RULE != 0 && useRank){                                    // RULE 1 canonical bp/bt (see D1P)
+        unsigned pm[16] = {0}, tm[16] = {0}; int any2 = 0, any3 = 0;
+        for (int r = 2; r <= 14; r++){
+            if (r >= 3){ int q = r - 1, c = chipOf(q), a = D1_kr[q] + D1_rS[q] + D1_aO[q];
+                if (a >= 2) any2 = 1;
+                if (a >= 3) any3 = 1;
+                for (int b = 1; b < 16; b++){
+                    if (a >= 2 && b + c >= 14) pm[b] |= 1u << q;
+                    if (any3) pm[b] |= 1u;
+                    if (any2) tm[b] |= 1u;
+                }
+            }
+            D1P[r][0] = D1T[r][0] = 0;
+            for (int b = 1; b < 16; b++){
+                D1P[r][b] = (unsigned char)(!pm[b] ? 0 : pm[b-1] == pm[b] ? D1P[r][b-1] : b);
+                D1T[r][b] = (unsigned char)(!tm[b] ? 0 : tm[b-1] == tm[b] ? D1T[r][b-1] : b);
+            }
+        }
+    }
+    if (RULE != 0 && useStr){                                     // RULE 1 straight / wheel reachability (see D1_sN)
+        for (int r = 3; r <= 14; r++){
+            for (int j = 1; j <= 5; j++){
+                int ok = r - j >= 2, n = 0;
+                for (int q = r - 1; ok && q >= r - j; q--){
+                    if (D1_kr[q] + D1_rS[q] + D1_aO[q] == 0) ok = 0; else n += D1_kr[q] == 0; }
+                D1_sN[r][j] = (unsigned char)(ok ? n : 99);
+            }
+            int ok = 1, n = 0;
+            for (int q = (r - 1 < 5 ? r - 1 : 5); q >= 2; q--){
+                if (D1_kr[q] + D1_rS[q] + D1_aO[q] == 0) ok = 0; else n += D1_kr[q] == 0; }
+            D1_wN[r] = (unsigned char)(ok ? n : 99);
+        }
+    }
+    int cut = (othersCount && SUFCUT >= 2) ? SUFCUT : 1;      // ranks >= cut+1 forward; rank cut and below: memo
+    if (cut > 1){
+        if (!smemo) smemo = calloc(SUFCAP, sizeof *smemo);
+        if (sctx_n + 16 > (uint32_t)(SCTXCAP * 7 / 10)){          // id table full: restart ids, and the memo with them
+            memset(sctx_key, 0, sizeof sctx_key); sctx_n = 0; memset(smemo, 0, SUFCAP * sizeof *smemo); sfill = 0; }
+        D1_flags = useRank | useStr << 1 | (sx >= 0) << 2 | RULE << 3;
+#ifdef ERRATIC                                                   // 14 bits per rank: kr 4 | kS 3 | rS 3 | aO 4 (<= 112 bits)
+        u128 d = 0; for (int r = 2; r <= cut; r++){
+            d |= (u128)(D1_kr[r] | D1_kS[r] << 4 | D1_rS[r] << 7 | D1_aO[r] << 10) << (14 * (r - 2)); D1_desc[r] = d;
+            const u128 ck = d | ((u128)D1_flags << 112) | ((u128)r << 120);      // nonzero (r >= 2)
+#else
+        u128 d = 0; for (int r = 2; r <= cut; r++){             // <= 80 bits (cut <= 9)
+            d |= (u128)(D1_kr[r] | D1_kS[r] << 3 | D1_rS[r] << 5 | D1_aO[r] << 7) << (10 * (r - 2)); D1_desc[r] = d;
+            const u128 ck = d | ((u128)D1_flags << 80) | ((u128)r << 88);        // nonzero (r >= 2)
+#endif
+            u64 x = (u64)ck * 0x9E3779B97F4A7C15ULL ^ (u64)(ck >> 64) * 0xD6E8FEB86659FD93ULL;
+            unsigned i = (unsigned)(x >> 40) & (SCTXCAP - 1);
+            while (sctx_key[i] && sctx_key[i] != ck) i = (i + 1) & (SCTXCAP - 1);
+            if (!sctx_key[i]){ sctx_key[i] = ck; sctx_id[i] = ++sctx_n; }
+            D1_ctx[r] = (u64)sctx_id[i] << H1KB; }      // above the state bits
+    }
+    HT1 *cur = &H1A, *nxt = &H1B; h1_reset(cur); h1_reset(nxt);
+    H1MASK = m <= 5 ? (1 << 13) - 1 : (m <= 7 ? (1 << 16) - 1 : H1CAP - 1);
+    h1_add(cur, 0, 1.0);
+    const int ru = RULE != 0, ci = useRank * 4 + useStr * 2 + (sx >= 0);   // specialised clone (RULE is 0 or 1 here)
+    double win = FWD_TAB[ru][ci](&cur, &nxt, m, cut);
+    if (cut > 1){ SufFn suf = SUF_TAB[ru][ci];
+        for (int it = 0; it < cur->n; it++)                          // states entering rank `cut`
+            win += cur->val[it] * suf(cut, cur->key[it] & ~15u, m - (int)(cur->key[it] & 15)); }
     return win / binom(Ncur, m);
 }
 
 // ======================================================================= per-state structure
 static int HS, hidx[16];
-#define RELCAP 65536                         // Checkered has 47,873 physical edges
+#ifndef RELCAP
+#define RELCAP 65536
+#endif                         // Checkered has 47,873 physical edges
 static int nrel; static u64 relH[RELCAP], relA[RELCAP]; static unsigned char relAc[RELCAP];
 static int relHl[RELCAP];                     // hand part as local mask (bits = positions in hidx)
 static double F[1024][6];                    // F[kl][j]: # edges with hand part subset of kl, |deck part| = j
@@ -410,63 +614,84 @@ static int U[6][1024];                       // U[m][kl]: union of hand parts su
 // ---- incremental set_state inside one action's enumeration (K fixed, H = K u X, H u R = K u R fixed).
 // Base raw table over all edges in K-local coordinates; per draw only edges touching X are corrected.
 // F stays exact; U keeps the stale (old) contributions too, i.e. becomes a superset -> junk filter weaker, still exact.
-static int ENUM_ON = 0; static u64 ctxK, ctxKR; static int ctxKn, ctxKidx[16];
-static double ctxFb[1024][6]; static int ctxUb[6][1024];
-static int *ctxEkl, *ctxEj0; static u64 *ctxErest; static int *ctxList[64], ctxListN[64];
 // Aggregated per-card moves: an edge whose deck part contains exactly one drawn card x moves from (K-part, j0) to
-// (K-part + x, j0 - 1). ctxD[x] holds these moves summed over all edges containing x: (K-local mask, j0, count).
+// (K-part + x, j0 - 1). cx->D[x] holds these moves summed over all edges containing x: (K-local mask, j0, count).
 // Edges with >= 2 drawn cards are then fixed explicitly from the per-pair lists (each at its two lowest drawn cards).
 typedef struct { short kl, j, c; } Mv;
-static Mv *ctxD[64]; static int ctxDN[64]; static unsigned char ctxWin1[64];
-static int *ctxPair[64*64], ctxPairN[64*64];
+// Round 8: one context = everything below; several are kept (CtxS slots) so that a race arm revisited in a later
+// halving round or re-scoring reuses its context instead of rebuilding it (64% of builds were repeats at d = 4).
+// Buffers are kept between builds and grown as needed; only the touched per-pair counts are reset.
+typedef struct {
+    u64 K, R, KR; int Kn, Kidx[16]; unsigned long long used;
+    double Fb[1024][6]; int Ub[6][1024];
+    int *Ekl, *Ej0; u64 *Erest; int *List[64], ListN[64];
+    Mv *D[64]; int DN[64]; unsigned char Win1[64];
+    int *Pair[64*64], PairN[64*64], PairT[64*64], PairTN;
+    int Cap, *ListBuf, ListCap, *PairBuf, PairCap; Mv *DBuf; int DCap;
+    u64 *sub; int ns, subCap;
+} CtxS;
+static int ENUM_ON = 0; static CtxS *cx;
 static int DFS_MAX_M = 3;                         // draws <= DFS_MAX_M use P_dfs, larger use P_ie (exact modes set 0)
-static void enum_ctx_set(u64 K, u64 R, u64 *sub, int ns){
-    ctxK = K; ctxKR = K | R; ctxKn = 0; for (int c = 0; c < 64; c++) if (K >> c & 1) ctxKidx[ctxKn++] = c;
-    memset(ctxFb, 0, sizeof ctxFb); memset(ctxUb, 0, sizeof ctxUb);
-    ctxEkl = malloc(ns * sizeof(int)); ctxEj0 = malloc(ns * sizeof(int)); ctxErest = malloc(ns * sizeof(u64));
-    for (int c = 0; c < 64; c++){ ctxListN[c] = 0; ctxList[c] = NULL; }
-    for (int i = 0; i < ns; i++){ u64 e = sub[i]; int l = 0; for (int t = 0; t < ctxKn; t++) if (e >> ctxKidx[t] & 1) l |= 1 << t;
-        ctxEkl[i] = l; ctxErest[i] = e & ~K; ctxEj0[i] = pc(e & ~K);
-        ctxFb[l][ctxEj0[i]] += 1; for (int m = ctxEj0[i]; m < 6; m++) ctxUb[m][l] |= l;
-        for (u64 r = e & ~K; r; r &= r - 1) ctxListN[__builtin_ctzll(r)]++; }
-    for (int c = 0; c < 64; c++) if (ctxListN[c]){ ctxList[c] = malloc(ctxListN[c] * sizeof(int)); ctxListN[c] = 0; }
-    for (int i = 0; i < ns; i++) for (u64 r = ctxErest[i]; r; r &= r - 1){ int c = __builtin_ctzll(r); ctxList[c][ctxListN[c]++] = i; }
-    static int agg[1024][6]; int KS = 1 << ctxKn;                   // K <= 10 cards (Painted keeps up to 9)
-    for (int c = 0; c < 64; c++){ ctxD[c] = NULL; ctxDN[c] = 0; ctxWin1[c] = 0; if (!ctxListN[c]) continue;
-        memset(agg, 0, KS * sizeof agg[0]); int nd = 0;
-        for (int q = 0; q < ctxListN[c]; q++){ int i = ctxList[c][q]; if (ctxEj0[i] == 1) ctxWin1[c] = 1; if (!agg[ctxEkl[i]][ctxEj0[i]]++) nd++; }
-        ctxD[c] = malloc(nd * sizeof(Mv));
-        for (int v = 0; v < KS; v++) for (int j = 1; j < 6; j++) if (agg[v][j]){ Mv mv = {(short)v, (short)j, (short)agg[v][j]}; ctxD[c][ctxDN[c]++] = mv; } }
-    for (int pq = 0; pq < 64*64; pq++){ ctxPairN[pq] = 0; ctxPair[pq] = NULL; }
-    for (int pass = 0; pass < 2; pass++){
-        for (int i = 0; i < ns; i++) for (u64 a = ctxErest[i]; a; a &= a - 1){ int x = __builtin_ctzll(a);
-            for (u64 b = a & (a - 1); b; b &= b - 1){ int y = __builtin_ctzll(b), pq = x * 64 + y;
-                if (pass) ctxPair[pq][ctxPairN[pq]++] = i; else ctxPairN[pq]++; } }
-        if (!pass) for (int pq = 0; pq < 64*64; pq++) if (ctxPairN[pq]){ ctxPair[pq] = malloc(ctxPairN[pq] * sizeof(int)); ctxPairN[pq] = 0; } }
-    ENUM_ON = !getenv("NOINC");
+static int ctxAgg[1024*8];                          // scratch, all zero between uses
+#define NCTX 24                                     // cached leaf contexts (slot 0: uncached, CERT and exact paths)
+static CtxS *ctxSlot[NCTX + 1]; static unsigned long long ctxTick = 0; static int ctxNoInc = -1;
+static CtxS *ctx_slot(int i){ if (!ctxSlot[i]){ ctxSlot[i] = calloc(1, sizeof(CtxS)); ctxSlot[i]->K = ~0ULL; } return ctxSlot[i]; }
+static void ctx_build(u64 K, u64 R, u64 *sub, int ns){
+    for (int t = 0; t < cx->PairTN; t++) cx->PairN[cx->PairT[t]] = 0; cx->PairTN = 0;   // this slot's previous build
+    cx->K = K; cx->KR = K | R; cx->Kn = 0; for (int c = 0; c < 64; c++) if (K >> c & 1) cx->Kidx[cx->Kn++] = c;
+    int KS = 1 << cx->Kn;                                            // K <= 10 cards (Painted keeps up to 9)
+    memset(cx->Fb, 0, KS * sizeof cx->Fb[0]); for (int m = 0; m < 6; m++) memset(cx->Ub[m], 0, KS * sizeof(int));
+    if (ns > cx->Cap){ cx->Cap = ns + ns / 2; free(cx->Ekl); free(cx->Ej0); free(cx->Erest);
+        cx->Ekl = malloc(cx->Cap * sizeof(int)); cx->Ej0 = malloc(cx->Cap * sizeof(int)); cx->Erest = malloc(cx->Cap * sizeof(u64)); }
+    int cnt[64] = {0}, ninc = 0, npair = 0;
+    for (int i = 0; i < ns; i++){ u64 e = sub[i]; int l = 0; for (int t = 0; t < cx->Kn; t++) if (e >> cx->Kidx[t] & 1) l |= 1 << t;
+        u64 r = e & ~K; int j = pc(r);
+        cx->Ekl[i] = l; cx->Erest[i] = r; cx->Ej0[i] = j;
+        cx->Fb[l][j] += 1; for (int m = j; m < 6; m++) cx->Ub[m][l] |= l;
+        ninc += j; npair += j * (j - 1) / 2;
+        for (; r; r &= r - 1) cnt[__builtin_ctzll(r)]++; }
+    if (ninc > cx->ListCap){ cx->ListCap = ninc + ninc / 2; free(cx->ListBuf); cx->ListBuf = malloc(cx->ListCap * sizeof(int)); }
+    if (ninc > cx->DCap){ cx->DCap = ninc + ninc / 2; free(cx->DBuf); cx->DBuf = malloc(cx->DCap * sizeof(Mv)); }
+    if (npair > cx->PairCap){ cx->PairCap = npair + npair / 2; free(cx->PairBuf); cx->PairBuf = malloc((cx->PairCap > 0 ? cx->PairCap : 1) * sizeof(int)); }
+    int off = 0; for (int c = 0; c < 64; c++){ cx->List[c] = cx->ListBuf + off; cx->ListN[c] = 0; off += cnt[c]; }
+    for (int i = 0; i < ns; i++){ int key = cx->Ekl[i] << 3 | cx->Ej0[i];        // per card: packed (K-part, j0) of its edges
+        for (u64 r = cx->Erest[i]; r; r &= r - 1){ int c = __builtin_ctzll(r); cx->List[c][cx->ListN[c]++] = key; } }
+    int dof = 0;
+    for (int c = 0; c < 64; c++){ cx->D[c] = cx->DBuf + dof; cx->DN[c] = 0; cx->Win1[c] = 0; if (!cx->ListN[c]) continue;
+        int *L = cx->List[c], nd = 0; Mv *D = cx->D[c];
+        for (int q = 0; q < cx->ListN[c]; q++){ int key = L[q]; if (!ctxAgg[key]++){ D[nd].kl = (short)(key >> 3); D[nd].j = (short)(key & 7); nd++; } }
+        for (int q = 0; q < nd; q++){ int key = D[q].kl << 3 | D[q].j; D[q].c = (short)ctxAgg[key]; ctxAgg[key] = 0; if (D[q].j == 1) cx->Win1[c] = 1; }
+        cx->DN[c] = nd; dof += nd; }
+    for (int i = 0; i < ns; i++) if (cx->Ej0[i] >= 2) for (u64 a = cx->Erest[i]; a; a &= a - 1){ int x = __builtin_ctzll(a);
+        for (u64 b = a & (a - 1); b; b &= b - 1){ int pq = x * 64 + __builtin_ctzll(b); if (!cx->PairN[pq]++) cx->PairT[cx->PairTN++] = pq; } }
+    int pof = 0; for (int t = 0; t < cx->PairTN; t++){ int pq = cx->PairT[t]; cx->Pair[pq] = cx->PairBuf + pof; pof += cx->PairN[pq]; cx->PairN[pq] = 0; }
+    for (int i = 0; i < ns; i++) if (cx->Ej0[i] >= 2) for (u64 a = cx->Erest[i]; a; a &= a - 1){ int x = __builtin_ctzll(a);
+        for (u64 b = a & (a - 1); b; b &= b - 1){ int pq = x * 64 + __builtin_ctzll(b); cx->Pair[pq][cx->PairN[pq]++] = i; } }
+    if (ctxNoInc < 0) ctxNoInc = getenv("NOINC") != NULL;
+    ENUM_ON = !ctxNoInc;
 }
-static void enum_ctx_clear(void){ ENUM_ON = 0; free(ctxEkl); free(ctxEj0); free(ctxErest);
-    for (int c = 0; c < 64; c++){ free(ctxList[c]); free(ctxD[c]); } for (int pq = 0; pq < 64*64; pq++) free(ctxPair[pq]); }
+static void enum_ctx_set(u64 K, u64 R, u64 *sub, int ns){ cx = ctx_slot(0); cx->K = ~0ULL; ctx_build(K, R, sub, ns); }
+static void enum_ctx_clear(void){ ENUM_ON = 0; }
 static int set_state_inc(u64 H){
-    u64 X = H & ~ctxK; int posX[64], mapT[1024];
-    int kt = 0; for (int j = 0; j < HS; j++){ int c = hidx[j]; if (ctxK >> c & 1) kt++; else posX[c] = j; }
-    int posK[16]; kt = 0; for (int j = 0; j < HS; j++) if (ctxK >> hidx[j] & 1) posK[kt++] = j;
-    int KS = 1 << ctxKn; for (int v = 0; v < KS; v++){ int l = 0; for (int t = 0; t < ctxKn; t++) if (v >> t & 1) l |= 1 << posK[t]; mapT[v] = l; }
+    u64 X = H & ~cx->K; int posX[64], mapT[1024];
+    int kt = 0; for (int j = 0; j < HS; j++){ int c = hidx[j]; if (cx->K >> c & 1) kt++; else posX[c] = j; }
+    int posK[16]; kt = 0; for (int j = 0; j < HS; j++) if (cx->K >> hidx[j] & 1) posK[kt++] = j;
+    int KS = 1 << cx->Kn; for (int v = 0; v < KS; v++){ int l = 0; for (int t = 0; t < cx->Kn; t++) if (v >> t & 1) l |= 1 << posK[t]; mapT[v] = l; }
     int S = 1 << HS;
     for (int k = 0; k < S; k++){ for (int j = 0; j < 6; j++) F[k][j] = 0; for (int m = 0; m < 6; m++) U[m][k] = 0; }
-    for (int v = 0; v < KS; v++){ int l = mapT[v]; for (int j = 0; j < 6; j++) F[l][j] = ctxFb[v][j]; for (int m = 0; m < 6; m++) U[m][l] = mapT[ctxUb[m][v]]; }
-    for (u64 xs = X; xs; xs &= xs - 1){ int x = __builtin_ctzll(xs); if (ctxWin1[x]) return 1;   // single-card moves
-        int bx = 1 << posX[x]; const Mv *d = ctxD[x];
-        for (int q = 0; q < ctxDN[x]; q++){ int l = mapT[d[q].kl], j = d[q].j, lx = l | bx;
+    for (int v = 0; v < KS; v++){ int l = mapT[v]; for (int j = 0; j < 6; j++) F[l][j] = cx->Fb[v][j]; for (int m = 0; m < 6; m++) U[m][l] = mapT[cx->Ub[m][v]]; }
+    for (u64 xs = X; xs; xs &= xs - 1){ int x = __builtin_ctzll(xs); if (cx->Win1[x]) return 1;   // single-card moves
+        int bx = 1 << posX[x]; const Mv *d = cx->D[x];
+        for (int q = 0; q < cx->DN[x]; q++){ int l = mapT[d[q].kl], j = d[q].j, lx = l | bx;
             F[l][j] -= d[q].c; F[lx][j-1] += d[q].c; for (int m = j - 1; m < 6; m++) U[m][lx] |= lx; } }
     for (u64 xs = X; xs; xs &= xs - 1){ int x = __builtin_ctzll(xs);                            // edges with >= 2 drawn
         for (u64 ys = xs & (xs - 1); ys; ys &= ys - 1){ int y = __builtin_ctzll(ys), pq = x * 64 + y;
             u64 below = X & ((1ULL << y) - 1);
-            for (int q = 0; q < ctxPairN[pq]; q++){ int i = ctxPair[pq][q]; u64 rest = ctxErest[i];
+            for (int q = 0; q < cx->PairN[pq]; q++){ int i = cx->Pair[pq][q]; u64 rest = cx->Erest[i];
                 if ((rest & below) != (1ULL << x)) continue;    // handled at its two lowest drawn cards
-                u64 nx = rest & X; int j0 = ctxEj0[i], jn = j0 - pc(nx);
+                u64 nx = rest & X; int j0 = cx->Ej0[i], jn = j0 - pc(nx);
                 if (jn == 0) return 1;
-                int l0 = mapT[ctxEkl[i]], l = l0;
+                int l0 = mapT[cx->Ekl[i]], l = l0;
                 for (u64 t = nx; t; t &= t - 1){ int b = 1 << posX[__builtin_ctzll(t)]; l |= b;
                     F[l0 | b][j0 - 1] -= 1; F[l0][j0] += 1; }    // undo the single-card moves
                 F[l0][j0] -= 1; F[l][jn] += 1; for (int m = jn; m < 6; m++) U[m][l] |= l; } } }
@@ -479,7 +704,7 @@ static int set_state_inc(u64 H){
 static int set_state(u64 H, u64 R){          // returns 1 if H already wins
     Rm = R; Ncur = pc(R); HS = 0;
     for (int c = 0; c < 64; c++) if (H >> c & 1) hidx[HS++] = c;
-    if (ENUM_ON && DFS_MAX_M == 0 && (H & ctxK) == ctxK && (H | R) == ctxKR) return set_state_inc(H);
+    if (ENUM_ON && DFS_MAX_M == 0 && (H & cx->K) == cx->K && (H | R) == cx->KR) return set_state_inc(H);
     nrel = 0; u64 HR = H | R;
 #ifndef __BMI2__
     // byte lookup tables: local hand-bit index of every card byte (replaces the per-edge bit loop)
@@ -539,7 +764,9 @@ long long catub_calls = 0, cat_hits = 0, cat_miss = 0;
 //   suit s : (kept cards of s, deck cards of s, m, #other deck cards)  - suit index itself is irrelevant
 //   ranks  : per rank (#kept, #in deck), m
 //   straight: per rank (kept?, #in deck), m
+#ifndef CCAP
 #define CCAP (1 << 21)
+#endif
 static u128 *ckey; static double *cval; static unsigned char *cused; static int cfill = 0;
 static int cache_get(u128 k, double *v){
     u64 x = (u64)k * 0x9E3779B97F4A7C15ULL ^ (u64)(k >> 64) * 0xD6E8FEB86659FD93ULL; unsigned i = (unsigned)(x >> 43) & (CCAP - 1);
@@ -554,7 +781,13 @@ static void cache_put(u128 k, double v){
 }
 static int USE_DP1 = 1;
 static long long cp_calls[9], cp_miss[9], cp_states[9]; static double cp_time[9]; static int CATPROF = 0;
+#ifdef ERRATIC
+#include "erratic/kernels.h"
+#endif
 static double catP(u64 K, int m, int which){          // which 0-3 suit, 4 ranks, 5 straights, 6 ranks|straights
+#ifdef ERRATIC
+    return catP_err(K, m, which);
+#endif
     if (!ckey){ ckey = malloc(CCAP * sizeof(u128)); cval = malloc(CCAP * sizeof(double)); cused = calloc(CCAP, 1); }
     // per-(K, deck) profiles, recomputed only when K or the deck changes (P_ie / catUB call catP repeatedly)
     static u64 lK = ~0ULL, lR = ~0ULL; static u128 profC, profS; static u64 skm[4], srm[4]; static int snr[4];
@@ -612,6 +845,9 @@ static double catP(u64 K, int m, int which){          // which 0-3 suit, 4 ranks
 // irrelevant), and per rank the kept/deck counts in the two other suits (0-2 each), m, RULE.
 long long pair_calls = 0, pair_miss = 0;
 static double catP2(u64 K, int m, int a, int b){
+#ifdef ERRATIC
+    { int sv = CAT; CAT = (1 << a) | (1 << b) | 0x30; double v = P_dp(K, m); CAT = sv; return v; }   // rare: uncached
+#endif
     u64 ma = 0, mb = 0; u64 oth = 0;
     for (int r = 2; r <= 14; r++){ int ko = 0, ro = 0;
         for (int s2 = 0; s2 < 4; s2++){ int q = byRS[r][s2]; if (q < 0) continue; int kin = K >> q & 1, rin = !kin && (Rm >> q & 1);
@@ -640,6 +876,9 @@ static void fok_init(void){
         FOK[x] = sum >= 40 || st; }
 }
 static double pair_direct(u64 K, int m, int a, int b){
+#ifdef ERRATIC
+    return -1;                                       // assumes one card per (rank, suit); the generic path is used
+#endif
     static int init = 0; if (!init){ fok_init(); init = 1; }
     int ka[2] = {0, 0}, da[2][13], nd[2] = {0, 0}, sidx[2] = {a, b};
     for (int z = 0; z < 2; z++) for (int r = 2; r <= 14; r++){ int q = byRS[r][sidx[z]]; if (q < 0) continue;
@@ -668,6 +907,23 @@ static double pair_direct(u64 K, int m, int a, int b){
 // three): subtract P(F_a and F_b and not U) = P(F_a or U) + P(F_b or U) - P(U) - P(F_a or F_b or U) for each
 // pair of suits that can both reach 5 (~3% of calls; the last term is a 2-suit P_dp). >= 15 cards: P_dp.
 long long ie_fallback = 0, ie_pair = 0;
+static int SEEIE = 1;                               // env SEEIE=0: always P_dp
+// Upper bound P(U) + sum_s [P(F_s or U) - P(U)] (union bound over the events F_s \ U), valid for any hand size and for
+// flush groups. *exact (if given) = 1 when P_see(K, m) would return this very number (P_ie path, no pair term).
+static double P_ub(u64 K, int m, int *exact){
+    int ksA[4], rsA[4], nok = 0;
+    for (int s2 = 0; s2 < 4; s2++){ ksA[s2] = pc(K & SMASK[s2]); rsA[s2] = pc(Rm & ~K & SMASK[s2]); }
+    double pu = catP(K, m, 6), t = pu;
+    for (int s2 = 0; s2 < 4; s2++){
+        if (s2 >= NGRP) continue;
+        int ks = ksA[s2], rsu = rsA[s2];
+        if (ks + (m < rsu ? m : rsu) < 5) continue;
+        double pf = catP(K, m, s2); if (pf == 0) continue;
+        t += catP(K, m, 8 + s2) - pu; nok++;
+    }
+    if (exact) *exact = SEEIE && !GROUPS && pc(K) + m < 15 && !(pc(K) + m >= 10 && nok >= 2);
+    return t;
+}
 static double P_ie(u64 K, int m){
     int ksA[4], rsA[4], ok[4]; double pfuA[4];
     for (int s2 = 0; s2 < 4; s2++){ ksA[s2] = pc(K & SMASK[s2]); rsA[s2] = pc(Rm & ~K & SMASK[s2]); }   // s2 = flush group
@@ -693,7 +949,6 @@ static double P_ie(u64 K, int m){
     return t;
 }
 // See-ahead bound P(K, m+5): P_ie (cached terms) when it is exact for that hand size and deck, else P_dp.
-static int SEEIE = 1;                               // env SEEIE=0: always P_dp
 static double P_see(u64 K, int m){
     if (SEEIE && !GROUPS && pc(K) + m < 15) return P_ie(K, m);
     int sv = CAT; CAT = 0x3f; double v = P_dp(K, m); CAT = sv; return v;
@@ -707,7 +962,9 @@ static double catUB(u64 K, int m, double stop){
             int ks = pc(K & SMASK[i]), rsu = pc(Rm & ~K & SMASK[i]);
             if (ks + (m < rsu ? m : rsu) < 5) continue;
         }
+#ifndef ERRATIC                                      // (an Erratic pile can hold 40 cards and straights)
         if (i == 5 && RULE == 0 && NT == 40) continue;   // Abandoned: no straight wins
+#endif
         t += catP(K, m, i);
         if (t > stop) break;
     }
@@ -717,6 +974,7 @@ static double catUB(u64 K, int m, double stop){
 // ======================================================================= V1
 typedef struct { u64 K; int m; int lvl; double ub; } Cand;   // lvl (V1 only): 1 = ub is the full catUB
 static int cmp_cand(const void *a, const void *b){ double x = ((Cand*)a)->ub, y = ((Cand*)b)->ub; return x < y ? 1 : x > y ? -1 : 0; }
+static int cmp_cand_k(const void *a, const void *b){ int r = cmp_cand(a, b); if (r) return r; u64 x = ((Cand*)a)->K, y = ((Cand*)b)->K; return x > y ? 1 : x < y ? -1 : 0; }   // ties: smaller K first
 
 long long v1_calls = 0, v1_evals = 0;
 static int TOPK = 0;                              // 0 = exact; k>0 = evaluate only the k best-bounded keeps
@@ -804,6 +1062,7 @@ static double RACE_SE = 0, RACE_RAW = 0, RACE_FRAC = 0.7; static int RACE_NRS = 
 static int RACE_TOPN = 1, RACE_NTOP = 0;          // env RACE_TOPN=n (<= 8, needs RACE_SH): halve down to n keeps and re-score them all
 static u64 RACE_TK[8]; static double RACE_TV[8], RACE_TSE[8];   // ... their keeps, values and standard errors, best first
 static int LAZYPROXY = 1;                         // env LAZYPROXY=0: compute p0 for every keep
+static int LAZYTOP = 1;                           // env LAZYTOP=0: top-level shortlist (d >= 3) computes P(K, m + k) for every keep
 static int RACEPROXY_DP = 0;                      // env RACEPROXY_DP=1: old generic P_dp proxy
 // Control variates (env RACE_CV=1): each sample of action K on draw X also returns c = P(K u X, CV_M), the chance that the
 // whole post-draw hand plus CV_M more cards wins. Its exact mean is P(K, m + CV_M) (one P_see per action), so the value
@@ -833,15 +1092,27 @@ static int NWORK;                                 // env THREADS: worker process
 static int RACE_INC = 1;                          // env RACE_INC=0: full set_state + DFS counter at the leaves
 static u64 *LC_sub, *LC_saveEL; static int LC_saveNEL, LC_sv, LC_on = 0;
 static void enum_ctx_set(u64 K, u64 R, u64 *sub, int ns); static void enum_ctx_clear(void);
+static int LEAFCACHE = 1;                         // env LEAFCACHE=0: rebuild every leaf context
 static void leaf_on(u64 K, u64 R){
     if (!RACE_INC || LC_on) return;
-    LC_sub = malloc(NE * sizeof(u64)); int ns = 0; for (int i = 0; i < NE; i++) if (!(E[i] & ~(K | R))) LC_sub[ns++] = E[i];
-    LC_saveEL = EL; LC_saveNEL = NEL; EL = LC_sub; NEL = ns; LC_sv = DFS_MAX_M; DFS_MAX_M = 0;
-    enum_ctx_set(K, R, LC_sub, ns); LC_on = 1;
+    CtxS *c = NULL; int hit = 0;
+    if (LEAFCACHE){ CtxS *old = NULL;
+        for (int i = 1; i <= NCTX; i++){ CtxS *t = ctx_slot(i); if (t->K == K && t->R == R){ c = t; hit = 1; break; }
+            if (!old || t->used < old->used) old = t; }
+        if (!c) c = old; }
+    else c = ctx_slot(1);
+    c->used = ++ctxTick; cx = c;
+    if (!hit){ c->K = ~0ULL;
+        if (c->subCap < NE){ free(c->sub); c->subCap = NE; c->sub = malloc(NE * sizeof(u64)); }
+        int ns = 0; for (int i = 0; i < NE; i++) if (!(E[i] & ~(K | R))) c->sub[ns++] = E[i];
+        c->ns = ns; ctx_build(K, R, c->sub, ns); c->K = K; c->R = R; }
+    else { if (ctxNoInc < 0) ctxNoInc = getenv("NOINC") != NULL; ENUM_ON = !ctxNoInc; }
+    LC_sub = c->sub; LC_saveEL = EL; LC_saveNEL = NEL; EL = LC_sub; NEL = c->ns; LC_sv = DFS_MAX_M; DFS_MAX_M = 0;
+    LC_on = 1;
 }
 static void leaf_off(void){
     if (!LC_on) return;
-    enum_ctx_clear(); DFS_MAX_M = LC_sv; EL = LC_saveEL; NEL = LC_saveNEL; free(LC_sub); LC_on = 0;
+    enum_ctx_clear(); DFS_MAX_M = LC_sv; EL = LC_saveEL; NEL = LC_saveNEL; LC_on = 0;
 }
 static double *RP_CV = NULL;                       // race_parallel: if set, controls go here (same layout as val)
 // Persistent worker pool (env RACE_POOL, default 1): the top level forks its workers once per solve instead of once per
@@ -998,16 +1269,50 @@ static double race_body(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
             u64 K = 0; for (int j = 0; j < hs; j++) if (kl >> j & 1) K |= 1ULL << hi[j];
             cs[nc].K = K; cs[nc].m = hs - k; nc++; }
         int pk = d >= 3 ? RACE_PROXY_TOP : 0;                    // d = 2: p0 (measured best there, 7.2)
-        double *pv = mmap(NULL, nc * sizeof(double), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+        int A_ = c.shortlist && c.shortlist < nc ? c.shortlist : nc;
+        double *pv = mmap(NULL, 2 * nc * sizeof(double), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
         int nw = NWORK < nc ? NWORK : nc; pid_t pids[64]; fflush(stdout); fflush(stderr);
+        if (LAZYTOP && !GROUPS){                                 // Checkered (values ~0.99): bounds prune nothing, measured slower
+            // Lazy: every keep gets the union upper bound P_ub (no multi-flush term; often exact already), then exact
+            // P_see only for keeps whose bound can still enter the top A_, in parallel batches. Same top A_ as the full sort.
+            for (int w = 0; w < nw; w++){ pid_t pp = nw > 1 ? fork() : 0;
+                if (pp == 0){ for (int i = w; i < nc; i += nw){ int ex; pv[i] = P_ub(cs[i].K, cs[i].m + pk, &ex); pv[nc + i] = ex ? pv[i] : -1; }
+                    if (nw > 1) _exit(0); break; }
+                pids[w] = pp; }
+            if (nw > 1) for (int w = 0; w < nw; w++){ int st; waitpid(pids[w], &st, 0); }
+            for (int i = 0; i < nc; i++) cs[i].ub = pv[i];
+            int ord[1024]; for (int i = 0; i < nc; i++) ord[i] = i;
+            for (int i = 1; i < nc; i++){ int x = ord[i], j = i; while (j > 0 && (cs[ord[j-1]].ub < cs[x].ub || (cs[ord[j-1]].ub == cs[x].ub && cs[ord[j-1]].K > cs[x].K))){ ord[j] = ord[j-1]; j--; } ord[j] = x; }
+            Cand top[1024]; int nt = 0, i = 0;                        // top[0..nt): exact values, best first (ties: smaller K)
+            while (i < nc){
+                if (nt == A_ && cs[ord[i]].ub < top[A_ - 1].ub) break; // bounds are sorted: nothing later can enter
+                int bi[64], nb = 0;
+                while (i < nc && nb < (nw > 1 ? nw : 1)){ if (nt == A_ && cs[ord[i]].ub < top[A_ - 1].ub) break;
+                    int q = ord[i++]; if (pv[nc + q] >= 0){ Cand x = cs[q]; x.ub = pv[nc + q];
+                        int j; if (nt < A_) j = nt++; else if (x.ub > top[A_ - 1].ub || (x.ub == top[A_ - 1].ub && x.K < top[A_ - 1].K)) j = A_ - 1; else continue;
+                        while (j > 0 && (top[j-1].ub < x.ub || (top[j-1].ub == x.ub && top[j-1].K > x.K))){ top[j] = top[j-1]; j--; } top[j] = x; }
+                    else bi[nb++] = q; }
+                if (!nb) continue;
+                int nwb = nw < nb ? nw : nb;
+                for (int w = 0; w < nwb; w++){ pid_t pp = nwb > 1 ? fork() : 0;
+                    if (pp == 0){ for (int t = w; t < nb; t += nwb) pv[nc + bi[t]] = P_see(cs[bi[t]].K, cs[bi[t]].m + pk); if (nwb > 1) _exit(0); break; }
+                    pids[w] = pp; }
+                if (nwb > 1) for (int w = 0; w < nwb; w++){ int st; waitpid(pids[w], &st, 0); }
+                for (int t = 0; t < nb; t++){ Cand x = cs[bi[t]]; x.ub = pv[nc + bi[t]];
+                    int j; if (nt < A_) j = nt++; else if (x.ub > top[A_ - 1].ub || (x.ub == top[A_ - 1].ub && x.K < top[A_ - 1].K)) j = A_ - 1; else continue;
+                    while (j > 0 && (top[j-1].ub < x.ub || (top[j-1].ub == x.ub && top[j-1].K > x.K))){ top[j] = top[j-1]; j--; } top[j] = x; }
+            }
+            for (int a = 0; a < nt; a++) cs[a] = top[a];
+            nc = nt;
+        } else {
         for (int w = 0; w < nw; w++){ pid_t pp = nw > 1 ? fork() : 0;
             if (pp == 0){ for (int i = w; i < nc; i += nw) pv[i] = P_see(cs[i].K, cs[i].m + pk); if (nw > 1) _exit(0); break; }
             pids[w] = pp; }
         if (nw > 1) for (int w = 0; w < nw; w++){ int st; waitpid(pids[w], &st, 0); }
         for (int i = 0; i < nc; i++) cs[i].ub = pv[i];
-        munmap(pv, nc * sizeof(double));
-        qsort(cs, nc, sizeof(Cand), cmp_cand);
-        int A_ = c.shortlist && c.shortlist < nc ? c.shortlist : nc;
+        qsort(cs, nc, sizeof(Cand), cmp_cand_k);
+        }
+        munmap(pv, 2 * nc * sizeof(double));
         for (int a = 0; a < A_; a++) cs[a].ub = P_see(cs[a].K, cs[a].m);
         nc = A_;
     } else
@@ -1532,6 +1837,8 @@ int main(int argc, char **argv){
     if (getenv("RESCORE")) RESCORE_TOP = atoi(getenv("RESCORE"));
     if (getenv("RESCORE_IN")) RESCORE_IN = atoi(getenv("RESCORE_IN"));
     if (getenv("LAZYPROXY")) LAZYPROXY = atoi(getenv("LAZYPROXY"));
+    if (getenv("LAZYTOP")) LAZYTOP = atoi(getenv("LAZYTOP"));
+    if (getenv("LEAFCACHE")) LEAFCACHE = atoi(getenv("LEAFCACHE"));
     if (getenv("RACEPROXY_DP")) RACEPROXY_DP = atoi(getenv("RACEPROXY_DP"));
     if (getenv("LAZYV1")) LAZYV1 = atoi(getenv("LAZYV1"));
     if (getenv("SEEIE")) SEEIE = atoi(getenv("SEEIE"));

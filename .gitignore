@@ -4,8 +4,11 @@ __pycache__/
 .DS_Store
 # build products (rebuild from v2.c)
 /v2
+/v2e
+/erratic/mkprob
 archive/v2_pre_refactor_bin
 archive/round4d/v2_exp
 *.dSYM/
 # overlay build product (rebuild with overlay/build.sh)
 /overlay/BalatroOverlay.app
+/dist/

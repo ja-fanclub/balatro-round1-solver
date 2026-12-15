@@ -56,4 +56,17 @@ echo "$OA 141287512604672 141287277723648 141287546159104" | COND=1 RACE_CV=1 NE
 
 # 8. draw sampler
 $BIN cache/Standard.prob vsample $OA 141287546159104 300 > "$OUT/vsample.txt"
+# 9. Erratic (separate binary v2e from erratic/build.sh; env ERRBIN): problem generator vs the Python rules, the
+#    kernels vs the DFS ground truth (Flush House included) on a full deck and a 38-card mid-round pile, and a race
+EB=${ERRBIN:-./v2e}
+.venv/bin/python erratic/test_mkprob.py > "$OUT/erratic_mkprob.txt"
+erratic/mkprob "$OUT/e0.prob" < erratic/deck_seed0.txt 2> "$OUT/erratic_mkprob_deck.txt"
+erratic/mkprob "$OUT/p0.prob" < erratic/pile_seed0.txt 2> "$OUT/erratic_mkprob_pile.txt"
+for e in e0 p0; do
+  $EB "$OUT/$e.prob" validate 1000 8 > "$OUT/erratic_validate_$e.txt"
+  $EB "$OUT/$e.prob" catcheck 500    > "$OUT/erratic_catcheck_$e.txt"
+  $EB "$OUT/$e.prob" dp1check 1000   > "$OUT/erratic_dp1check_$e.txt"
+done
+echo "9399533578 265478373365" | RACE_R=1 COND=1 RACE_CV=1 THREADS=$T $EB "$OUT/p0.prob" race 2 5 32 256 0 2 5 | awk '{$4="T"; print}' > "$OUT/erratic_race_d2.txt"
+rm -f "$OUT/e0.prob" "$OUT/p0.prob"
 echo "regress: outputs in $OUT"

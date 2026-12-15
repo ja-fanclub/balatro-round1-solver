@@ -2,17 +2,13 @@ import AppKit
 
 // BalatroOverlay
 //   BalatroOverlay [--scan-key ctrl+opt+s] [--hide-key ctrl+opt+q] [--quit-key ctrl+opt+shift+q] [--record-key ctrl+opt+r]
+//   (keys, --budget and --options override the Settings window's saved values for this launch)
 //                  [--budget 5] [--options 3] [--solver-dir <repo>] [--random] [--game-dir <Balatro.love dir>] [--no-dock]
 //   BalatroOverlay parse <screenshot.png>               prints what the parser reads and the advice, as JSON
 //   BalatroOverlay preview <screenshot.png> <out.png>   same, plus the overlay drawn onto the screenshot
 
 struct Options {
-    var scanKey = "ctrl+opt+s"
-    var hideKey = "ctrl+opt+q"
-    var quitKey = "ctrl+opt+shift+q"
-    var recordKey = "ctrl+opt+r"    // toggles whether screen recordings (OBS) see the overlay
-    var budget = 5.0
-    var options = 3          // discards listed, best first
+    var settings = Settings.load()   // hotkeys, budget, options: saved values, then the flags below
     var solverDir: String?
     var random = false
     var gameDir = GameAssets.defaultGameDir
@@ -27,12 +23,14 @@ struct Options {
             let a = args[i]
             let next = i + 1 < args.count ? args[i + 1] : ""
             switch a {
-            case "--scan-key": scanKey = next; i += 1
-            case "--hide-key": hideKey = next; i += 1
-            case "--quit-key": quitKey = next; i += 1
-            case "--record-key": recordKey = next; i += 1
-            case "--budget": budget = Double(next) ?? budget; i += 1
-            case "--options": options = max(1, min(8, Int(next) ?? options)); i += 1
+            case "--scan-key": settings.scanKey = next; i += 1
+            case "--hide-key": settings.hideKey = next; i += 1
+            case "--quit-key": settings.quitKey = next; i += 1
+            case "--record-key": settings.recordKey = next; i += 1
+            case "--budget": settings.budget = Double(next) ?? settings.budget; i += 1
+            case "--options":
+                let r = Settings.optionsRange
+                settings.options = max(r.lowerBound, min(r.upperBound, Int(next) ?? settings.options)); i += 1
             case "--solver-dir": solverDir = NSString(string: next).expandingTildeInPath; i += 1
             case "--random": random = true      // placeholder solver: random cards and percentage
             case "--no-dock": dock = false      // no Dock icon (then only the hotkeys control the app)
@@ -58,7 +56,7 @@ func makeSolver(_ opts: Options) -> Solver {
         print("v2 solver not found (pass --solver-dir <repo>)")
         return UnavailableSolver(note: "Solver not found: pass --solver-dir <repo>")
     }
-    return V2Solver(dir: dir, budget: opts.budget, topN: opts.options)
+    return V2Solver(dir: dir, budget: opts.settings.budget, topN: opts.settings.options)
 }
 
 func describe(_ a: Advice, _ hand: [Card]) -> String {
@@ -82,6 +80,8 @@ func stateJSON(_ r: ParseResult, advice: Advice? = nil) -> String {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let opts: Options
+    private(set) var settings: Settings
+    private var settingsWindow: SettingsWindowController?
     let overlay = OverlayWindow()
     var parser: Parser!
     let solver: Solver
@@ -92,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     init(opts: Options) {
         self.opts = opts
+        settings = opts.settings
         solver = makeSolver(opts)
     }
 
@@ -104,21 +105,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         parser = Parser(assets: assets)
         work.async { OCR.warmUp() }
 
-        guard let scan = HotKeys.parse(opts.scanKey), let hide = HotKeys.parse(opts.hideKey),
-              let quit = HotKeys.parse(opts.quitKey), let record = HotKeys.parse(opts.recordKey) else {
-            fail("Couldn't understand the keys \(opts.scanKey) / \(opts.hideKey) / \(opts.quitKey) / \(opts.recordKey).")
-            return
+        NSApp.mainMenu = makeMainMenu()
+        if let bad = registerHotKeys() { fail(bad); return }
+        print("BalatroOverlay running. Scan: \(settings.scanKey)  Hide: \(settings.hideKey)  Quit: \(settings.quitKey)"
+              + "  Show in recordings: \(settings.recordKey) (now \(OverlayWindow.visibleInRecordings ? "on" : "off"))")
+
+        // Ask for Screen Recording now rather than on the first key press.
+        Task { _ = try? await Capture.game() }
+    }
+
+    /// (Re)registers the four hotkeys from `settings`. Returns an error message if a key can't be understood.
+    @discardableResult
+    func registerHotKeys() -> String? {
+        HotKeys.unregisterAll()
+        let s = settings
+        guard let scan = HotKeys.parse(s.scanKey), let hide = HotKeys.parse(s.hideKey),
+              let quit = HotKeys.parse(s.quitKey), let record = HotKeys.parse(s.recordKey) else {
+            return "Couldn't understand the keys \(s.scanKey) / \(s.hideKey) / \(s.quitKey) / \(s.recordKey)."
         }
         let ok = [HotKeys.register(scan) { [weak self] in self?.scan() },
                   HotKeys.register(hide) { [weak self] in self?.hideOverlay() },
                   HotKeys.register(quit) { NSApp.terminate(nil) },
                   HotKeys.register(record) { [weak self] in self?.toggleRecording() }]
         if ok.contains(false) { print("warning: a hotkey is already taken by another app") }
-        print("BalatroOverlay running. Scan: \(scan)  Hide: \(hide)  Quit: \(quit)  Show in recordings: \(record)"
-              + " (now \(OverlayWindow.visibleInRecordings ? "on" : "off"))")
+        return nil
+    }
 
-        // Ask for Screen Recording now rather than on the first key press.
-        Task { _ = try? await Capture.game() }
+    /// Settings window changes: save, re-register the hotkeys, pass budget and options to the solver.
+    func apply(_ s: Settings) {
+        guard s != settings else { return }
+        let keysChanged = s.keys.map(\.value) != settings.keys.map(\.value)
+        settings = s
+        s.save()
+        if keysChanged { registerHotKeys() }
+        solver.configure(budget: s.budget, topN: s.options)
+    }
+
+    @objc func showSettings() {
+        if settingsWindow == nil {
+            settingsWindow = SettingsWindowController(
+                settings: settings,
+                onChange: { [weak self] in self?.apply($0) },
+                onRecordingKey: { [weak self] recording in
+                    // while a key field listens, the old hotkeys must not fire (or swallow the keys)
+                    if recording { HotKeys.unregisterAll() } else { self?.registerHotKeys() }
+                },
+                onVisibleInRecordings: { [weak self] in self?.overlay.setVisibleInRecordings($0) })
+        }
+        settingsWindow?.show()
+    }
+
+    // Clicking the Dock icon (or opening the app again) while it runs opens Settings.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showSettings()
+        return false
+    }
+
+    private func makeMainMenu() -> NSMenu {
+        let main = NSMenu(), appItem = NSMenuItem()
+        main.addItem(appItem)
+        let app = NSMenu()
+        app.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "Quit BalatroOverlay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = app
+        let editItem = NSMenuItem()   // copy/paste in text fields
+        main.addItem(editItem)
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        return main
     }
 
     private func fail(_ msg: String) {
@@ -137,18 +196,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func toggleRecording() {
         let on = !OverlayWindow.visibleInRecordings
         overlay.setVisibleInRecordings(on)
+        settingsWindow?.setVisibleInRecordings(on)
         print("overlay visible in screen recordings: \(on ? "on" : "off")")
     }
 
     // Right-click menu on the Dock icon (Quit is added by macOS).
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()
-        menu.addItem(withTitle: "Scan now (\(opts.scanKey))", action: #selector(menuScan), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Hide overlay (\(opts.hideKey))", action: #selector(menuHide), keyEquivalent: "").target = self
-        let rec = menu.addItem(withTitle: "Show in screen recordings (\(opts.recordKey))", action: #selector(menuRecording), keyEquivalent: "")
+        menu.addItem(withTitle: "Scan now (\(settings.scanKey))", action: #selector(menuScan), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Hide overlay (\(settings.hideKey))", action: #selector(menuHide), keyEquivalent: "").target = self
+        let rec = menu.addItem(withTitle: "Show in screen recordings (\(settings.recordKey))", action: #selector(menuRecording), keyEquivalent: "")
         rec.target = self
         rec.state = OverlayWindow.visibleInRecordings ? .on : .off
         menu.addItem(withTitle: "Show last capture", action: #selector(menuReveal), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: "").target = self
         return menu
     }
     @objc private func menuReveal() {

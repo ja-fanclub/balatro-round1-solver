@@ -1,6 +1,9 @@
 """Average first-blind win chance per deck: random deals, each solved with the overlay's settings.
 
-  deck_winrates.py <n per deck> <discards> <out.jsonl>
+  deck_winrates.py <n per deck> <discards> <out.jsonl> [deals.jsonl]
+
+With deals.jsonl (an earlier output), the same deals are solved again, e.g. with another number of discards.
+Env DECKS=Standard,Plasma limits the decks (e.g. DECKS=Standard with 4 discards = the Red deck).
 
 Every deal's value is the solver's re-scored estimate of P(win) when following its advice (an unbiased estimate of
 that policy's value), so the mean over deals is the deck's win rate under the overlay, with sampling error from both
@@ -24,10 +27,12 @@ def solve(prob, H, d):
 
 if __name__ == '__main__':
     n, d, path = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+    reuse = {(x['deck'], x['deal']): x['H'] for x in map(json.loads, open(sys.argv[4]))} if len(sys.argv) > 4 else {}
     with open(path, 'a') as fo:
         for i in range(n):                                   # decks interleaved, so machine drift hits all alike
             for name, (prob, ncards, hand) in DECKS.items():
+                if os.environ.get('DECKS') and name not in os.environ['DECKS'].split(','): continue
                 rng = random.Random(f'{name}-{d}-{i}')
-                H = sum(1 << c for c in rng.sample(range(ncards), hand))
+                H = reuse.get((name, i)) or sum(1 << c for c in rng.sample(range(ncards), hand))
                 t0 = time.time(); v, se = solve(prob, H, d)
                 fo.write(json.dumps({'deck': name, 'd': d, 'deal': i, 'H': H, 'v': v, 'se': se, 'wall': time.time() - t0}) + '\n'); fo.flush()

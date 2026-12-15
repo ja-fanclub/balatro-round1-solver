@@ -19,7 +19,29 @@ runs the round-1 solver (`v2`) on it, then shows its advice and the chance of cl
 | `ctrl+opt+R` | Show / hide the overlay in screen recordings (OBS: use a Display Capture source, or a Window Capture of BalatroOverlay; a Balatro window capture never contains it) |
 | `ctrl+opt+shift+Q` | Quit the app (or Quit from the Dock icon) |
 
-Right-click the Dock icon for Scan, Hide, "Show last capture" and Quit.
+Right-click the Dock icon for Scan, Hide, "Show last capture", Settings and Quit.
+
+## Install from a release
+
+Download `BalatroOverlay-<version>-macOS-arm64.zip` from the GitHub release (Apple Silicon, macOS 14+), unzip it and
+move `BalatroOverlay.app` to Applications. The solver is inside the app; it reads card sprites and the font from your
+own Balatro install (Steam). The app is signed ad hoc (no Apple Developer ID), so macOS blocks the first launch:
+either run `xattr -dr com.apple.quarantine /Applications/BalatroOverlay.app` once, or open it, then System Settings →
+Privacy & Security → "Open Anyway". On the first scan, allow Screen Recording when asked.
+
+To build a release zip yourself: `release/build_mac.sh <version>` (writes `dist/`).
+
+## Settings
+
+Click the Dock icon (or Settings… in the app menu, cmd+,) to open the Settings window, separate from the overlay:
+
+- **Hotkeys**: click a key, then press the new combination (at least one of ctrl/opt/shift/cmd; F-keys may stand alone;
+  Esc cancels). A key already used by another action is refused.
+- **Discard options to list**: 1–3, how many different discards the overlay lists when it advises a discard, best first, each with its win chance.
+- **Time limit**: 1–20 s, the cap for solves with 2–4 discards left (1 discard left is exact and instant).
+- **Overlay visible to OBS and other recorders**: the same switch as ctrl+opt+R.
+
+Changes apply at once and are remembered. Command-line flags below override a saved value for that launch only.
 
 ## Build and run
 
@@ -63,7 +85,7 @@ Keys are written like `cmd+shift+f8`, `ctrl+opt+space`, `f9`. Other options:
 | Option | Meaning |
 |---|---|
 | `--budget <s>` | Seconds per solve with 2–4 discards left (default 5). |
-| `--options <n>` | Discards listed, best first (default 3). Each gets its own ±; the re-scoring time is shared between them, so each ± is about √n times wider than with `--options 1`. |
+| `--options <n>` | Discards listed, best first (1–3, default 3). Each gets its own ±; the re-scoring time is shared between them, so each ± is about √n times wider than with `--options 1`. |
 | `--solver-dir <repo>` | Where `v2` and `cache/*.prob` are (default: the repository the app was built in). |
 | `--random` | Placeholder mode: 5 random hand cards and a random percentage, no solver. |
 | `--game-dir <dir>` | `Balatro.love`, if the game isn't in the default Steam folder. |
@@ -81,7 +103,7 @@ Keys are written like `cmd+shift+f8`, `ctrl+opt+space`, `f9`. Other options:
 
 The draw pile goes in as `R` (`RACE_R=1`, so mid-round states work), taken from the View Deck table, or
 inferred at the start of a round. Decks map to `cache/Standard.prob` (also Painted, with its 10-card hand),
-`Abandoned`, `Plasma` and `Checkered` (second copies in the club/diamond slots). Erratic isn't supported.
+`Abandoned`, `Plasma` and `Checkered` (second copies in the club/diamond slots). Erratic: the problem is built from hand + draw pile at each scan (`erratic/mkprob`) and solved by `v2e`; build both with `erratic/build.sh`.
 
 ## What it reads
 
@@ -115,6 +137,7 @@ BalatroOverlay preview shot.png out.png    # same, plus the overlay drawn onto t
 | `Sources/main.swift` | App delegate, hotkey → capture → parse → solve → overlay; CLI modes. |
 | `Sources/Capture.swift` | ScreenCaptureKit: the Balatro window if visible, else the display under the mouse. The overlay is never captured. |
 | `Sources/HotKeys.swift` | Global hotkeys (Carbon `RegisterEventHotKey`, no Accessibility permission needed). |
+| `Sources/Settings.swift`, `Sources/SettingsWindow.swift` | Saved settings and the Settings window (SwiftUI). |
 | `Sources/Overlay.swift` | The click-through panel (screen-saver level, joins all Spaces including full-screen ones). |
 | `Sources/Parser.swift` | Screenshot → `GameState`. |
 | `Sources/Assets.swift` | Loads sprites and the font from the game install. |
