@@ -1,4 +1,4 @@
-# HANDOFF: Balatro round-1 solver (state as of 2026-12-14, after round 4 + refactor)
+# HANDOFF: Balatro round-1 solver (state as of 2026-12-14, after round 5: Painted fix, Checkered in C, suffix memo, aggregated corrections)
 
 Read this first. Everything here was measured; the "tried and rejected" list (section 9) is there so nothing gets re-tested. Older raw notes are in `archive/` (`HANDOFF_round4_raw.md`, `NOTES.md`). **This file supersedes them.**
 
@@ -73,21 +73,24 @@ Every card lies in some edge of a fresh deck, so **there are no dead cards at th
 | `hypergraph.py` | Brute-force minimal edges, cached in `cache/edges_<name>.pkl`. |
 | `symmetry.py` | Automorphisms (bliss), group closure, Burnside counts. |
 | `test_rules.py`, `test_symmetry.py` | Threshold tests, closed-form edge counts, group orders, orbit counts. |
-| `export_problems.py` | Writes `cache/<deck>.prob` for C. |
+| `export_problems.py` | Writes `cache/<deck>.prob` for C, plus `cache/Checkered.prob` and `Checkered.grp` (physical cards, section 2.1). |
 | `decode.py` | Standard mask → cards. |
 | **`v2.c`** | **The solver** (~1,050 lines, single file, global state, fork-based parallelism). Section 3. |
 | `tests/regress.sh`, `tests/golden/` | Regression suite with golden outputs (section 5). |
 | `experiments/` | Round-4d instrumented copy `v2_exp.c` (dumps, node census, phase timers), `canon8.py`, category-8 dump. **Not** the solver. |
+| `overlay/` | macOS hotkey + screenshot + click-through overlay front end (Swift, `overlay/build.sh`). Reads deck, hand, discards and the draw pile from a screenshot, runs `v2 race` on it (`RACE_R=1`) and shows the discard (or winning play) with P(win). See `overlay/README.md`. Not part of the regression suite. |
 | `RESEARCH_4d.md` | Research and experiment plan for the next speedups (section 10). |
 | `results/` | Current reference data (section 8); `results/history/` holds superseded runs. |
 | `archive/` | Old sources and notes: `v1.c` (first exact last-layer solver, independent-set DFS, ground truth), `v2_round2.c`, `v2_round3_pre_mac.c`, `v2_round4_cert{1,2,3}.c`, `v2_round4_pre_dp1.c`, **`v2_round4_pre_refactor.c`** (last version with all removed modes), `draw_equiv.py`, `NOTES.md`, the old handoff. |
 
 ### 2.1 Data conventions
 - **Card mask:** u64, bit i = type index i in `rules.Problem.types`. Standard: i = 4·(rank − 2) + suit, suits S, H, C, D. **Abandoned has 40 types (2–10, A), so its indices differ; never decode Abandoned masks with Standard indexing** (that once produced a false "bug").
-- `.prob`: line 1 `n_types n_edges rule` (rule 0 = target 300, 1 = Plasma); then `rank suit chips` per type; then one edge mask per line.
+- `.prob`: line 1 `n_types n_edges rule` (rule 0 = target 300, 1 = Plasma, **2 = Checkered**: target 300 with flush groups); then `rank suit chips` per type; then one edge mask per line.
 - `.grp`: line 1 `n_elems n_types`; then one permutation per line (image of each type index).
 - **Painted** = `Standard.prob` with 10-card hands; hand size is always `popcount(H)`.
-- **Checkered and Erratic are not supported in C** (duplicate cards break single-bit masks); Python handles them.
+- **Checkered** (`cache/Checkered.prob`, `.grp`, written by `export_problems.py`) = 52 *physical* cards in Standard layout: copy c of (rank r, suit s ∈ {♠, ♥}) is bit 4(r − 2) + s + 2c. So the second copies sit in the C/D slots, `decode.py` prints them as ♣/♦, and the flush groups are {0, 2} and {1, 3}. Edges are the 4,155 type-multiset edges expanded to 47,873 physical edges (checked against `rules.py` on 20,000 random hands: 0 mismatches). Duplicates can't form a flush house or five of a kind (only 2 copies per suit), so the win rule is Standard's with merged suits.
+- `.grp` for Checkered: the 12-element type group lifted, × the global copy swap per suit = 48 elements. The 2²⁶ per-rank copy swaps aren't listed; the solver handles them analytically (3.8).
+- **Erratic is not supported in C** (copy counts vary per type); Python handles it.
 
 ---
 
@@ -107,18 +110,27 @@ P(K ∪ Y contains an edge), Y a uniform m-subset of the global deck `Rm` (`Ncur
   - states that can't still draw m cards are dropped
 
   A winning path adds w·C(cards below r, m − drawn) and stops.
-- **`CAT` bits:** 0–3 flush/SF in suit s; 4 rank hands (FH, quads, Plasma trips and two pair); 5 straights; **bit 6 = test flag that disables shortcuts**. Explicit suits are enumerated card by card. Other suits are counted per rank if bit 4 or 5 is on, otherwise lumped into one blank pool. **With several categories, `P_dp` returns the union, not the intersection.**
+- **Flush groups:** all flush logic counts cards per group `GM[g]` (a suit mask): one group per suit, except Checkered ({0,2}, {1,3}; up to 2 cards of a group per rank). `SMASK[g]` is the group's card mask.
+- **`CAT` bits:** 0–3 flush/SF in group g; 4 rank hands (FH, quads, Plasma trips and two pair); 5 straights; **bit 6 = test flag that disables shortcuts**. Explicit suits are enumerated card by card. Other suits are counted per rank if bit 4 or 5 is on, otherwise lumped into one blank pool. **With several categories, `P_dp` returns the union, not the intersection.**
 - Used for: final hands of ≥ 10 cards (Painted, via `P_ie`); the see-ahead bound `P_dp(K, m+5)`; p0 (P(win right after the draw)) for action ordering; and as the reference in the checks.
 
 ### 3.2 `P_dp1(K, m)`: the same DP for ≤ 1 explicitly tracked suit
-Identical transitions. The state is packed into 29 bits (`drawn 4 | grun 3 | anyA 1 | bt 4 | bp 4 | cnt 3 | sum 6 | run 3 | hA 1`), stored in a generation-stamped open-addressing table (no clearing). Every cached category uses it. `NODP1=1` falls back to `P_dp`. Checked by `dp1check` (0 difference).
+Identical transitions, written once in `dp1_step` (always inlined). The state is packed into 29 bits (`drawn 4 | grun 3 | anyA 1 | bt 4 | bp 4 | cnt 3 | sum 6 | run 3 | hA 1`), stored in a generation-stamped open-addressing table (no clearing). Every cached category uses it. `NODP1=1` falls back to `P_dp`. Checked by `dp1check` (0 difference).
 
-### 3.3 `P_ie(K, m)`: exact inclusion–exclusion (final hands ≤ 9 cards)
-Two suits can't both hold 5 cards, so the flush events F_s are disjoint. With U = rank hands ∪ straights:
-**P(win) = P(U) + Σ_s [P(F_s ∪ U) − P(U)]**, summed only over suits that can still reach 5. Final hands ≥ 10 cards → `P_dp` with CAT = 0x3f.
+**Suffix memo (`sufW`, env `SUFCUT`, default 8, 0 = off, max 9).** For categories that track ranks (4, 5, 6, 8+s), Rall is rank-local. The forward sweep runs A → cut+1. Each state entering rank `cut` then adds w·W(cut, state, left), where W = the number of winning ways to draw `left` more cards from ranks ≤ cut. W is computed top-down with memoisation at every rank ≤ cut. Its key is the state (drawn replaced by left), the rank, flags (useRank, useStr, tracked group?, RULE), and the descriptor of ranks 2..r: 10 bits per rank (kept, kept in group, group deck, other deck), **u128** (a u64 overflowed at cut 8 and gave wrong values; see 10). The memo is global per process: 2²⁰ slots (25 MB), flushed at 70% load. 2²²–2²⁴ were no faster, and the bigger tables cost page faults in short-lived fork workers (Abandoned got 35% slower at 2²²). Integer counts, so it's bit-identical to the plain sweep (`dp1check` with SUFCUT 0, 7, 9; all exact solves unchanged).
+
+### 3.3 `P_ie(K, m)`: exact inclusion–exclusion
+With ≤ 9 final cards, two groups can't both hold 5 cards, so the flush events F_s are disjoint. With U = rank hands ∪ straights:
+**P(win) = P(U) + Σ_s [P(F_s ∪ U) − P(U)]**, summed only over groups that can still reach 5.
+- **10–14 final cards (Painted):** two flushes can coexist, never three. For each pair a < b of groups that can both reach 5 with the m draws (~3% of calls), subtract P(F_a ∩ F_b ∖ U).
+- **RULE 0, |K| + m = 10:** that pair forces K ⊆ a ∪ b and every draw into a ∪ b, so no rank holds 3 cards and U reduces to the straights 8–Q, 9–K, T–A. `pair_direct` counts it exactly: it enumerates the a-side and b-side draws, buckets each by its rank pattern on 8..A (128 classes), and combines them (the `FOK` table: 5-card flush with chip sum ≥ 40 or a straight flush, wheel included).
+- **Otherwise** it uses P(F_a ∪ U) + P(F_b ∪ U) − P(U) − P(F_a ∪ F_b ∪ U), with the last term a 2-group `P_dp` memoised by `catP2`.
+- **≥ 15 cards:** `P_dp` with CAT = 0x3f.
+
+Values come from sums of quotients, so they can differ from `P_dp` in the last ulp. That is why Painted `validate` now reports 2.22e-16 (it was 1.11e-16 when Painted used `P_dp`).
 
 ### 3.4 `catP(K, m, which)`: global memo (2²¹ slots, flushed at 70% load)
-The key holds exactly what the value depends on. Per-(K, deck) profiles are cached across consecutive calls.
+The key holds exactly what the value depends on. Per-(K, deck) profiles are cached across consecutive calls. They are built from one 4-bit nibble per rank (`RSH[r]`, `NIB` = every deck file has that layout, checked at load; the old 13 × 4 loop remains as a fallback): ~5% faster on both test actions.
 
 | which | Term | Key |
 |---|---|---|
@@ -127,11 +139,14 @@ The key holds exactly what the value depends on. Per-(K, deck) profiles are cach
 | 5 | straights | per-rank (kept?, deck count), m |
 | 6 | U | per-rank counts, m |
 | 8+s | F_s ∪ U | suit-s masks + per-rank counts, m (suit index not in key) |
+| (catP2) | F_a ∪ F_b ∪ U | both groups' masks (sorted) + per-rank other-suit (kept, deck), m |
+
+Checkered keys use 2 bits per rank for the group's kept/deck counts, plus per-rank other-group (kept, deck) counts for 8+s.
 
 `catUB(K, m, stop)` = Σ of category terms, an exact upper bound with early stop. `CATPROF=1` (with `exactK`) prints calls, misses and DP time per category.
 
 ### 3.5 `P_dfs(K, m)` and `P_exact`
-Independent-set counting over the relevant edges from `set_state`. `P_exact` uses `P_dfs` for m ≤ `DFS_MAX_M`, else `P_ie`. **`DFS_MAX_M = 3` in sampling modes, 0 in exact modes** (`exactK`/`exact2`; env `DFSMAX` overrides). This is measured: 20.2 → 12.7 s on the old machine.
+Independent-set counting over the relevant edges from `set_state`. `P_exact` uses `P_dfs` for m ≤ `DFS_MAX_M`, else `P_ie`. **`DFS_MAX_M = 3` in `race`, 0 in exact modes and (round 6) in CERT bet samples** (`exactK`/`exact2`; env `DFSMAX` overrides). This is measured: 20.2 → 12.7 s on the old machine.
 
 ### 3.6 `set_state(H, R)` and `set_state_inc`
 `set_state` scans the edge list `EL`/`NEL` and builds, by subset-sum (zeta) transforms over the hand's local bit positions:
@@ -142,6 +157,8 @@ It returns 1 if H already wins. Local masks come from PEXT (x86 BMI2) or byte lo
 
 `set_state_inc` is used only inside `exact_chance_part` when `DFS_MAX_M == 0`:
 - Per action, a base table holds every edge's (K-part, deck size); per draw, only edges touching the drawn cards X are corrected.
+- **Aggregated corrections:** an edge with exactly one drawn card x moves (K-part, j) → (K-part + x, j − 1). `ctxD[x]` holds these moves summed per (K-local mask, j), so a draw applies ≤ 2^|K|·5 entries per card instead of every edge containing x. Then every edge with ≥ 2 drawn cards is fixed once, at its two lowest drawn cards, from the per-pair lists `ctxPair`: undo its single-card moves, apply the true move. `ctxWin1[x]` flags a one-card win.
+- Checked by a scratch build that compared F with a from-scratch `set_state` on every draw of three actions (Standard, Painted, Checkered): F bitwise equal, U always a superset.
 - F stays exact. U keeps stale contributions (a superset), which only weakens the junk filter, so V1 stays exact.
 - It does not build the `rel*` lists, so `P_dfs` can't be used there.
 
@@ -149,12 +166,15 @@ It returns 1 if H already wins. Local masks come from PEXT (x86 BMI2) or byte lo
 1. Enumerate keeps with |K| from hs − 5 to hs − 1.
 2. **Junk-keep dominance** (proven at the last discard only): skip a keep holding a card in no usable edge if that card could be dropped (`kl & ~U[m][kl]`).
 3. Union bound per keep from F. Visit keeps in bound order via a max-heap: O(n) build, pop on demand.
-4. Stop when bound ≤ best. For m ≥ 3, skip a keep if `catUB` ≤ best; otherwise evaluate `P_exact`.
-5. `TOPK > 0` = approximate (only the first k keeps). `NOCAT=1` disables catUB.
+4. **Lazy re-keying (round 6, default; `LAZYV1=0` = old order):** a popped keep (m ≥ 3) that only has its F bound gets its *full* `catUB` (not the early-stopped one, which is not a bound) and goes back into the heap with that key. A keep popped with its catUB key is evaluated with `P_exact`. Stop when the top key ≤ best. Keeps are thus evaluated exactly in catUB order.
+   - Measured on bench_v1: 10-card hands 1.03 → 0.77 ms/state (exact evals 22.6 → 17.3); 8-card 0.178 → 0.167 ms. Values identical.
+   - It changes which keep is reported only on exact ties: 2 of the 4,000 `query4000` states, where both keeps give the bitwise-identical probability by `P_ie`, `P_dp` and `P_dfs`. The golden was regenerated for that.
+5. `TOPK > 0` = approximate (only the first k keeps; uses the old order). `NOCAT=1` disables catUB.
 
-Measured: 2.8 exact keep evaluations and 13.9 catUB calls per V1.
+Measured (old order): 2.8 exact keep evaluations and 13.9 catUB calls per V1 (8 cards); 22.6 and 164 for 10 cards.
 
 ### 3.8 Exact two-discard solve
+- **Checkered copy swaps:** swapping the two copies of one (rank, suit) is a symmetry whenever both are in the deck. `copy_canon(X, R)` keeps only draws where a single drawn copy is the first one, weighting each by 2^k (k = such types). The stabiliser test uses `copy_canon(g(X))`, so weight = |Stab|/fix · 2^k. The orbit-weight assert still checks the total, and turning it off gave identical action values with 6.6–9.8× more orbits. Keeps are deduplicated the same way (`copy_canon(K, H)`).
 - **`exact_chance(H, K, R, m, stab)`:** enumerates all m-subsets X of the deck. It keeps the canonical draw (smallest mask) of each orbit under Stab(H) ∩ Stab(K), weights it by the orbit size, and sums V1. It asserts the weights total C(n, m). It filters the edge list to edges ⊆ K ∪ R. **Forked over `THREADS` workers** (interleaved 256-draw blocks, pipes): results are bit-identical; scaling flattens past 10 workers (the P-cores).
 - **`exact2` (no CERT):**
   1. Order actions by p0. The first action is solved exhaustively and becomes the incumbent.
@@ -169,6 +189,9 @@ Measured: 2.8 exact keep evaluations and 13.9 catUB calls per V1.
   4. Rescreen only if the incumbent improved.
 
   The chosen value is always exact; P(not optimal) ≤ (#cert-pruned)·δ.
+  - **Screening costs (round 6)** go through the same fast paths as the exhaustive solve:
+    - Bet samples use `set_state_inc` + `P_ie` (`BETDFS=0`, default; `BETDFS=3` = old full `set_state` + DFS). Bet CPU-s on the 9 openings fell 42 → 26, with identical outputs and sample counts.
+    - The see-ahead bound uses `P_see` = `P_ie` when exact (no flush groups, < 15 final cards; `SEEIE=0` = old `P_dp`): 21.5 → 17.7 CPU-s, identical outputs. Painted (15 cards) and Checkered still use `P_dp` there.
   - **Betting test** (Waudby-Smith & Ramdas): H0: E[V1 | no immediate win] ≥ thr = (best − p0)/(1 − p0). Draws are sampled conditional on no immediate win by rejection.
   - Capital ∏(1 + λᵢ(thr − xᵢ)) with predictable λᵢ = clip(g/(σ̂² + g²), 0, 0.5/(1 − thr)), g = thr − μ̂, using a prior pseudo-observation (μ = thr, σ² = 0.25).
   - By Ville's inequality, stopping at capital ≥ 1/δ errs with probability ≤ δ at any stopping time. Phase 1 runs ≤ `BET_MAXN` = 1,024 samples on one core; `bet_deep` continues up to 131,072 in parallel batches, with λ fixed per batch (still predictable).
@@ -177,6 +200,19 @@ Measured: 2.8 exact keep evaluations and 13.9 catUB calls per V1.
 
 ### 3.9 `race`: approximate solver for any d
 p0 shortlist, then successive halving with common random numbers; an action is dropped when its paired mean difference to the leader is below −z SE. `COND=1` samples only non-winning draws and uses p0 + (1 − p0)·mean (unbiased; needs proxy_extra = 0). Recursive for d ≥ 3. `RACE_DUMP=1` prints every shortlisted action at the top level.
+
+Round 6 additions (all outputs unchanged unless the new env knobs are set):
+- **Parallel top level:** the samples of each halving round (and of the re-score) are spread over `THREADS` fork workers. Every sample has its own seeded stream, so results don't depend on `THREADS`. Measured: 4–4.6× on 14 workers at d = 3.
+- **Shortlist proxy:**
+  - p0 comes from `P_see` (cached `P_ie` when exact) instead of the generic `P_dp`: 20.0 → 5.8 ms per race call for the proxy alone.
+  - The exact top-A by p0 is found lazily (`LAZYPROXY`, default on): every keep gets the union bound from one `set_state`, and exact p0 is computed only while the bound can still enter the shortlist. Race call 23.9 → 17.8 ms (Standard), 8.0 → 6.1 (Abandoned), 52 → 43 (Checkered). Results identical.
+- **Re-score (`RESCORE=n` top level, `RESCORE_IN=n` inner levels):** the chosen action is re-valued on n fresh draws (seed independent of the selection). This removes the winner's-curse bias of the in-sample mean, which was 0.4–0.9 pts at d = 3. With both set, the reported value is an unbiased estimate of the value of the policy actually played (racing at every level), so in expectation it is a **lower bound** on the optimum. The output gains `se <SE> raw <in-sample mean> nrs <re-score samples>`.
+- **Time budget (`RACE_BUDGET=T` seconds, with `RESCORE=-1`):** the top level stops doubling once the next round would pass `RACE_FRAC`·T (default 0.7). The rest of T re-scores the chosen action in parallel batches. Racing that ends early (one survivor) leaves more for the re-score. Only the first round can't be cut, so d = 4 on Painted/Checkered runs 5.3–7.7 s for T = 5. `SEED` sets the seed (default 4242).
+- **`evalK` mode** (race args; stdin `H K1 K2 …`): values each keep under the race policy below it on the same `NEVAL` fresh draws (paired), with the difference to K1 and its SE. Used for the accuracy table (7.4). (Bug fixed: the serial path computed K2's p0 against a leftover sub-deck; thread-independent now. All reported numbers used 14 threads and were unaffected.)
+- **Sequential Halving (`RACE_SH=1`, needs `RACE_BUDGET`)** at the top level (Karnin, Koren & Somekh 2013): ⌈log₂A⌉ rounds of equal time; survivors share sample indices (common random numbers), and the better half by mean goes on. With shortlist 16 it beats the z-elimination race at 5 s (7.4).
+- **Leaf contexts (`RACE_INC`, default on):** every d = 2 race action gets the `set_state_inc` context of CERT's bet samples (edges narrowed to K ∪ R, `P_ie`). Race d = 3: 2.14 → 1.77 s, identical output.
+- **Dynamic work handout (`RACE_DYN`, default on):** workers take contiguous chunks from a shared counter instead of i mod THREADS, so E-core workers no longer hold up each round. −6.9% at d = 3 on 14 workers, identical output.
+- **Top-level shortlist for d ≥ 3 by P(K, m + 5) (`RACE_PROXY_TOP`, default 5; 0 = p0)**, computed in parallel. For d = 2, p0 stays (it ranks best there, 7.2). The shortlisted keeps keep exact p0 for `COND`. The budget clock now starts before the shortlist. It fixed the one large miss at 5 s (opening 361616245760: +1.18 pts at d = 3, +0.95 at d = 4); the other openings gave the same pick or a −0.09 to 0 pt tie. This intentionally changed `race_d3` in the golden set (opening 2's pick).
 
 ### 3.10 What the refactor removed (all recoverable from `archive/v2_round4_pre_refactor.c`)
 | Removed | Why |
@@ -207,28 +243,36 @@ All golden outputs are otherwise byte-identical, and ASan + UBSan are clean.
 | `bench_v1` | `n hand removed [topk] [dfsmax]` | V1 values on random states (stdout), stats (stderr) |
 | `exactK` | `H K` | exact 2-discard value of one action (needs `.grp`) |
 | `exact2` | `[v]`, stdin opening masks | exact 2-discard value; with `CERT=δ`, the certified pipeline |
-| `race` | `d`, then per depth 2..d `shortlist n0 nmax proxy_extra z`, then `v1topk`; stdin openings | `H value K seconds samples V1calls` |
+| `race` | `d`, then per depth 2..d `shortlist n0 nmax proxy_extra z`, then `v1topk`; stdin openings | `H value K seconds samples V1calls` (+ `se raw nrs` with `RESCORE`) |
+| `evalK` | as `race`; stdin `H K1 K2 …` | paired values of the keeps under the race policy (`NEVAL` draws, `SEED`) |
 | `vsample` | `H K n` | `X win V1` for n uniform draws (stratification data) |
 
-**Environment:** `THREADS` (worker processes, default 1, max 64), `CERT`, `BET_MAXN`, `COND`, `RACE_DUMP`, `PROGRESS`, `DFSMAX`, `NOCAT`, `CATPROF`, `NODP1`.
+**Environment:** `RACE_R` (`race` reads `H R` pairs instead of openings, for any draw pile; used by `overlay/`), `THREADS` (worker processes, default 1, max 64), `CERT`, `BET_MAXN`, `COND`, `RACE_DUMP`, `PROGRESS`, `DFSMAX`, `NOCAT`, `CATPROF`, `NODP1`, `LAZYV1`, `BETDFS`, `SEEIE`, `RACE_BUDGET`, `RACE_FRAC`, `RESCORE`, `RESCORE_IN`, `SEED`, `NEVAL`, `LAZYPROXY`, `RACEPROXY_DP`, `SUFCUT` (suffix-memo cut rank, default 8, 0 = off), `NOINC` (disable `set_state_inc`).
 
 **Recommended runs:**
 - Exact-in-practice, 2 discards: `CERT=1e-9 THREADS=14 ./v2 cache/Standard.prob exact2 < openings`
 - Fully exact: `THREADS=14 ./v2 cache/Standard.prob exact2 v < openings`
 - Approximate, 2 discards (config B + COND): `COND=1 ./v2 cache/Standard.prob race 2 5 32 256 0 2 5`
 - Approximate, 3 discards (fast config): `./v2 cache/Standard.prob race 3 5 16 64 0 2  3 8 32 0 1.5  3`
+- **~5 s per opening, any deck, with an unbiased value and SE** (round 6; accuracy in 7.4). Prefix every line with `COND=1 THREADS=14 RACE_BUDGET=5 RESCORE=-1 RESCORE_IN=8`:
+  - Add `RACE_SH=1` as well.
+  - d = 2: `./v2 cache/<Deck>.prob race 2 16 16 4096 0 2 0`
+  - d = 3: `./v2 cache/<Deck>.prob race 3 3 8 16 0 1.5  16 8 4096 0 2  0`
+  - d = 4 (Standard): `./v2 cache/Standard.prob race 4 3 8 16 0 1.5  2 4 8 0 1.5  16 4 4096 0 2  0`
+  - The last number (leaf `v1topk`) is 0 = exact leaves. Measured paired against top-3 leaves: +1.17 pts at d = 3 and +0.68 pts at d = 4 (positive on all 9 openings), for 1.26× / 1.21× the time per sample.
+  - Painted uses `cache/Standard.prob` with 10-card openings.
 
 ---
 
 ## 5. Validation (run after ANY change to `v2.c`)
 
-`tests/regress.sh ./v2 <outdir>` then `diff -r tests/golden <outdir>` must be empty (~2.5 min on 14 cores). It covers:
-- `validate`, `catcheck` and `dp1check` on Standard, Abandoned and Plasma; Painted `validate`
+`tests/regress.sh ./v2 <outdir>` then `diff -r tests/golden <outdir>` must be empty (~3.5 min on 14 cores). It covers:
+- `validate`, `catcheck` and `dp1check` on Standard, Abandoned, Plasma and Checkered; Painted `validate`
 - the V1 regression on 4,000 states (values and keeps)
 - `bench_v1` values
 - `exactK` (THREADS = 1 and 14)
 - fully exact `exact2` on opening B with its per-action log
-- CERT on the 9 openings plus one Abandoned and one Plasma opening
+- CERT on the 9 openings plus one Abandoned, one Plasma, one Painted (283794796708384) and one Checkered (565428150616256) opening
 - `race` at d = 2 (9 openings) and d = 3 (2 openings)
 - `vsample`
 
@@ -241,53 +285,51 @@ Also:
 - A change that intentionally alters outputs must say why, and regenerate the golden set with `tests/regress.sh ./v2 tests/golden`.
 
 Totals validated so far:
-- DP = DFS on ~60,000 random keeps (all four decks)
-- `dp1check` 0 difference on 99,000 tests
+- DP = DFS on ~60,000 random keeps (all four decks), plus 30,000 Painted 10-card keeps with the new `P_ie` (≥ 223 pair corrections each run) and 3,000 Checkered keeps
+- `dp1check` 0 difference on 99,000 tests, plus Checkered and suffix-memo cuts 0/7/8/9
+- `set_state_inc` F bitwise equal to `set_state` on every draw of three actions (round 5)
 - V1 bit-identical on 4,000 states since round 2
 - `v1.c` matched brute force on 12 hand-checked keeps
 
 ---
 
-## 6. Performance (M4 Pro unless noted)
+## 6. Performance (M4 Pro unless noted; round 5, `v2.c` md5 e194132a…)
 
 | Quantity | Now | History |
 |---|---|---|
-| Test action `exactK 141287546224992 141287546159104` (keep 4/draw 4, 98,591 orbits), 1 thread | **2.7–2.9 s** | old machine 11.7 s; Mac start of round 4: 7.0 s |
-| Opening A keep-3 winner (745,888 orbits), 14 workers | **3.1 s** | 6.5 s |
-| Fully exact opening A, 14 workers | **153 s** | 313 s; old machine > 20 min, never finished |
-| CERT, 9 openings (mean per opening) | **3.27 s** | 12.1 → 5.6 → 3.27 s |
+| Test action `exactK 141287546224992 141287546159104` (keep 4/draw 4, 98,591 orbits), 1 thread | **1.8 s** | 2.7–2.9 s (round 4); old machine 11.7 s; Mac start of round 4: 7.0 s |
+| Opening A keep-3 winner (745,888 orbits), 14 workers | **2.0 s** | 3.1 s; 6.5 s |
+| Fully exact opening A, 14 workers | **103 s** | 153 s; 313 s; old machine > 20 min, never finished |
+| CERT, 9 Standard openings (mean per opening) | **2.59 s** | 3.27 s; 12.1 → 5.6 s |
 | V1 on a random state (5 removed), old machine | 0.52–0.56 ms | 490 ms in round 1 |
-| race B + COND, d = 2, old machine | 0.22 s/opening | |
-| race fast config, d = 3, old machine | 3–8 s/opening | |
+| race fast config, d = 3, 9 openings, 1 thread | **1.42 s/opening** | 1.47 s (round 4, M4); old machine 3–8 s |
 
-**Where exhaustive time goes now** (test action, 1 thread, 2.7 s):
-
-| Piece | Time |
-|---|---|
-| `set_state_inc` per-edge corrections | 0.54 s |
-| `set_state_inc` zeta transforms | 0.18 s |
-| DP category 8 (F_s ∪ U): 133k misses (~16–18% of calls), 38.7M states, ~7.4 µs/miss | ~1.0 s |
-| DP categories 0–6 (miss rates ≤ 4%) | ~0.25 s |
-| V1 loop, heap, `catP` lookups, `catUB` | ~0.7 s |
+**Round-5 gains on the test action** (each measured as a back-to-back pair on the same machine): the original 2.8 s → suffix memo 2.5 s (category 8: 1.21 → 0.84 s) → aggregated `set_state_inc` 2.0 s → `dp1_step` always-inline 1.9 s → memo table 2²⁰ 1.8 s. The Checkered generalisation cost ~0.15 s until the group counts in `catUB`/`P_ie` were switched to `SMASK` popcounts. After all of it, `set_state` (inc + zeta) is ~33% of samples, then `dp1_step`, `sufW`, V1 and `catP`.
 
 `P_dp1` is **compute/branch-bound, not memory-bound**: layers hold ≤ 290 states (98% < 64), table size 2¹⁰–2¹⁴ changes time < 8%, ~25 ns ≈ 110 cycles per state expansion. Hardware counters were not available (no Xcode/Instruments, no root).
 
-**CERT time split** (9 openings, before the DP work; proportions still roughly hold): winner exhaustive 54%, non-winner exhaustive 25% (mostly the first-by-p0 incumbent, gap 1.1–1.75 pts, plus near-ties 0.26–0.65 pts), screening 21% (of which sampling ~10%).
+**3 and 4 discards (race) spend their time differently** (1 thread, Standard, round 6 before leaf contexts):
+- V1 at the leaves ~81%: exact keep probabilities ~50%, `set_state` ~19%, catUB ~8%. Calls cost ~100–150 µs.
+- Inner shortlist proxies ~15%; the top shortlist and everything else ~3%.
+- So leaf V1 speed, sample allocation and the shortlist decide 3/4-discard quality; CERT's screening/winner split doesn't apply.
 
-**Per-deck speed (2026-12-14, M4 Pro, `v2.c` md5 64b5f1d2…).** Random openings from `random.Random(2026)` (9 Abandoned 8-card, 6 Painted 10-card, of which 2 already win); Standard uses `openings9.txt`.
+**CERT time split** (9 openings, round 4; proportions roughly hold): winner exhaustive 54%, non-winner exhaustive 25% (mostly the first-by-p0 incumbent, gap 1.1–1.75 pts, plus near-ties 0.26–0.65 pts), screening 21% (of which sampling ~10%).
 
-| Deck | CERT d = 2, 14 thr (per opening) | race d = 2 B+COND, 1 thr | race d = 3 fast config, 1 thr |
-|---|---|---|---|
-| Standard | 0.5–5.8 s, mean 3.3 s (29.7 s for 9) | 0.089 s | **1.47 s measured** (0.69–2.39 s; 13.2 s for 9) |
-| Abandoned | 0.1–0.6 s, mean 0.33 s | 0.024 s | ~0.4 s (estimate: × 16.6, the Standard d3/d2 ratio) |
-| Painted | **48–405 s, mean 250 s** (4 non-winning openings) | 0.19–0.55 s | ~5–9 s (estimate) |
-| Checkered | not supported in C (duplicate cards) | — | — (estimate ≈ Standard: same 52 cards, hand 8) |
+**Per-deck speed, 2 discards** (M4 Pro, 14 workers, CERT δ = 1e-9). Random openings from `random.Random(2026)`: 9 Abandoned 8-card, 6 Painted 10-card (2 of them already win; the 4 others timed), 9 Checkered physical 8-card non-winning. Standard uses `openings9.txt`. Every value and keep was identical in every version.
 
-- **Painted is slow because of `P_ie`'s ≥ 10-card fallback.** With 10 cards, `P_ie` calls the uncached 4-suit `P_dp` (CAT = 0x3f) on every exact evaluation. `sample` on `exactK 283794796708384 2319819210752` (THREADS = 1) puts 12,524 of 12,915 samples (97%) in `P_dp` under V1. That is ~16k calls/s, ~60 µs each.
-- **Only 3.1% of those calls can hold two flushes.** 22.5k of 716k need K ⊆ suits s ∪ t, with both suits able to reach exactly 5 and m = (5 − k_s) + (5 − k_t); counted in a scratch copy. In the other 97%, the flush events are still disjoint, so the cached `P_ie` formula is exact. See next step 0.
-- **Exact d = 3 is out of reach by ~10⁵×, independent of kernel speedups.** One first action needs an exact d = 2 value for each of ~10⁵–10⁶ draw orbits (stabilisers are ~trivial after a discard, 7.3), at ≥ 3 s each (CERT) or ~150 s each (fully exact). That is ≥ 4 days per action on 14 cores. d = 3 stays approximate (race), or would need certified sampling at the top layer.
+| Deck | Round 4 | **Round 5** | race d = 2 (B+COND, 1 thr) | race d = 3 (fast config, 1 thr) |
+|---|---|---|---|---|
+| Standard | mean 3.3 s (0.5–5.8) | **2.6 s** (0.5–4.7) | 0.089 s | 1.42 s measured |
+| Abandoned | 0.39 s (0.33 in an earlier run; noise) | **0.39 s** (fork/screening bound, unchanged) | 0.024 s | ~0.4 s (est.) |
+| Painted | **mean 250 s** (48–405) | **28 s** (5.6–56), 9× | 0.19–0.55 s | ~5–9 s (est.) |
+| Checkered | not supported | **3.1 s** (1.9–5.6) | 0.19 s | 0.56 s (3 openings, measured) |
 
-**Database scope:** at ~3.3 s/opening, all 11.2M canonical Standard openings would take ≈ 430 days on this machine, so solve on demand only. Plasma (32.8M openings) and Painted (194.5M) likewise; d ≥ 3 is approximate only (race).
+- **Painted, step by step** (same 4 openings): cached `P_ie` with a `P_dp` fallback for possible double flushes, 100 s; pairwise correction with a 2-group `P_dp`, 82 s; `pair_direct` count, 40 s; suffix memo + aggregated corrections, 28 s. Its single-thread profile was 97% `P_dp` before. Only 3.1% of its 10-card evaluations (22.5k of 716k) can hold two flushes.
+- Painted's biggest action is keep 3 / draw 7 (~27M raw draws, |Stab| = 1). Most of the remaining time is that exhaustive enumeration, with category 8 at ~50% of it.
+- **Checkered** values are 0.91–0.999: flushes are much easier with 26 cards per suit. Copy canonicalisation cuts orbits 6.6–9.8× per action.
+- **Exact d = 3 is out of reach by ~10⁵×, independent of kernel speedups.** One first action needs an exact d = 2 value for each of ~10⁵–10⁶ draw orbits (stabilisers are ~trivial after a discard, 7.3), at ≥ 2.6 s each (CERT) or ~100 s (fully exact). That is ≥ 3 days per action on 14 cores. d = 3 stays approximate (race), or would need certified sampling at the top layer.
+
+**Database scope:** at ~2.6 s/opening, all 11.2M canonical Standard openings would take ≈ 340 days on this machine, so solve on demand only. Plasma (32.8M openings) and Painted (194.5M) likewise; d ≥ 3 is approximate only (race).
 
 ---
 
@@ -331,6 +373,32 @@ Totals validated so far:
 - **Top-k keeps at the last layer** (400 states, old V1): k = 3 → 0.33 pts mean loss; k = 5 → 0.09; k = 8 → 0.01.
 - **3 discards (nested racing):** heavier inner layers were not better. On the one disagreement, the fast pick scored 0.813 vs 0.793 (SE 0.006). Spend samples on the outer layer. Nested values run ~1 pt high (winner's curse); re-score finalists on fresh draws.
 
+### 7.4 Accuracy of the ~5 s approximate mode (round 6, recommended runs in section 4)
+14 workers, `RACE_BUDGET=5`; the machine was partly busy with other work, so the budget bought slightly fewer samples than on an idle machine.
+- **Value** = re-scored on fresh draws: an unbiased estimate of the value of the policy actually played, so it errs low in expectation, never high.
+- **Reference:**
+  - d = 2: the exact (CERT) optimum, compared with the exact value of the chosen keep.
+  - d = 3/4: a 30 s run (shortlist 16, old racing). When the picks differ, the two keeps are compared paired with `evalK` (384–1,024 shared draws; SE 0.02–0.25 pts).
+  - A negative regret means the 5 s pick beat the reference.
+
+| Deck | Discards | Openings | Time mean (max) | Value SE | Same pick as reference | Regret mean / max (pts) | Value − exact (d = 2) |
+|---|---|---|---|---|---|---|---|
+| Standard | 2 | 9 | 5.0 s (5.0) | 0.12 pts | 9/9 | 0.00 / 0.00 | mean −0.02, max 0.12 pts |
+| Standard | 3 | 9 | 5.0 s (5.0) | 0.18 pts | 7/9 | −0.17 / 0.00 | |
+| Standard | 4 | 9 | 4.9 s (5.0) | 0.26 pts | 6/9 | −0.03 / +0.44 | |
+| Abandoned | 2 | 9 | 5.0 s (5.0) | 0.10 pts | 9/9 | 0.00 / 0.00 | mean +0.04, max 0.18 pts |
+| Abandoned | 3 | 9 | 5.0 s (5.0) | 0.12 pts | 6/9 | −0.15 / +0.05 | |
+| Checkered | 2 | 9 | 5.0 s (5.0) | 0.01 pts | 8/9 | 0.00 / 0.01 | mean +0.01, max 0.11 pts |
+| Checkered | 3 | 9 | 4.8 s (5.0) | 0.01 pts | 8/9 | 0.00 / 0.00 | |
+| Painted | 2 | 4 | 5.0 s (5.0) | 0.04 pts | 2/4 | 0.03 / 0.12 | mean +0.02, max 0.04 pts |
+| Painted | 3 | 4 | 4.7 s (4.9) | 0.03 pts | 1/4 | 0.00 / 0.01 | |
+
+- The Standard d = 3/4 rows are from the final code (budget-safe Sequential Halving). The rest come from the same configs one step earlier, which only overran at d = 4.
+- 4 discards is measured on Standard only (the only deck where it matters).
+- **Before round 6** (z-elimination race, shortlist 10/8, top-3 leaves, p0 shortlist): Standard regret max 2.31 pts at d = 3 and 1.64 at d = 4; in-sample values ran 0.4–0.9 pts high.
+- **What the table does not cover:** for d ≥ 3, regret is measured against a stronger approximate run, not the true optimum. The inner levels play an approximate (racing) policy. An exact d = 3 value is out of reach (6.1), and the information-relaxation upper bound was too loose to bracket it (9.26).
+- Data: `results/round5/accuracy_5s.jsonl` (the 5 s runs) and `accuracy_references.jsonl` (references, the first-pass 5 s runs and exact comparisons).
+
 ### 7.3 Structure facts
 - **Draw equivalence** (`archive/draw_equiv.py`):
   - when discards remain after the draw: essentially none (twin classes 1.0×, local group = global stabiliser)
@@ -356,7 +424,9 @@ Totals validated so far:
 |---|---|
 | `openings9.txt` | the 9 Standard test openings |
 | `exact2_openingA_{summary,actions}.txt`, `exact2_rest7_*`, `exact2_openingB_*` | fully exact solves; the actions logs carry K mask and exact value per exhaustively solved action (B's old log has no masks) |
-| `cert7_9openings_*` | current CERT run (summary + verbose log) |
+| `cert7_9openings_*` | round-4 CERT run (summary + verbose log) |
+| `round5/accuracy_*.jsonl` | accuracy table 7.4: 5 s runs and references |
+| `round5/` | round-6 CERT runs, one line per opening (`H value K time …`): `cert_standard.txt` (the 9 openings), `cert_abandoned.txt`, `cert_checkered.txt`, `cert_painted.txt`, with their `openings_*.txt` (random, `random.Random(2026)`; Checkered masks are physical cards, 2.1) |
 | `exactK_race_choices.txt` | exact values of every keep the racing configs chose |
 | `analyze_race_exact.py` | regret table of section 7.2 (reads `history/`) |
 | `v1_states4000.txt`, `v1_states4000_exact_values.txt` | V1 regression input and values |
@@ -379,7 +449,7 @@ Totals validated so far:
 **Screening and sampling**
 
 8. Look-ahead proxies p(m+1), p(m+3), p(m+5) for screening: worse than p0, and p(m+5) is ~0.1–0.6 s each.
-9. Heavier inner layers for d ≥ 3: no accuracy gain.
+9. Heavier inner layers for d ≥ 3: no accuracy gain. **Re-measured in round 6 without bias** (paired `evalK`, re-scored values, d = 3, 9 openings, against inner `3 8 16`): `5 8 16` +0.05 pts at 1.39× time; `3 16 32` −0.06 at 1.65×; `5 16 32` −0.02 at 2.32×; `8 16 64` −0.02 at 4.25×. The old conclusion holds.
 10. Empirical-Bernstein certification (Maurer–Pontil, looks 512/2,048/8,192/32,768): valid but needs ~7× more samples than the betting test; its 7·ln(1/δ)/3n term dominates at small n. Replaced.
 11. **Stratified sampling for CERT** (suit counts, rank/pair structure): ≤ ~1.4× variance cut. Exact stratum weights would be needed conditional on no immediate win, and a predictable stratum-mean control variate widens the range to [−1, 2]. Ceiling ≤ 3% of wall time. OCBA-style budget allocation has the same ceiling (it targets the same screening slice).
 12. Draw-parallel sampling with a fork per small batch: fork overhead dominated. Action-parallel screening replaced it.
@@ -392,13 +462,22 @@ Totals validated so far:
 16. A giant fixed hash table for every DP call: cache misses. Fixed with capacity per m.
 17. **Lazy best-first selection in V1** instead of sorting: slower (3.4 → 4.4 s); the loop visits many keeps. A max-heap is used.
 18. Bigger/smaller DP hash tables (2¹⁰–2¹⁴ slots): < 8% effect; not memory-bound. Swiss/cuckoo/Robin Hood tables would target the wrong bottleneck.
-19. Exhaustive-enumeration scaling beyond 10 workers: the E-cores add little (flattens past 10 workers = P-cores).
-21. A global precompiled ZDD/MDD of the win function (rejected on paper, 2026-12-14). Each query would restrict it to (K, deck) and count by cardinality, at O(|DD| · m). The per-call rank DP is already a reduced, instance-restricted MDD of ≤ 290 nodes, with pruning by draws left and chip thresholds, which a global diagram can't do. The only decision-diagram idea that pays here is cross-call node sharing, which is step 12.1 (suffix memo). Its ceiling: the DP is ~46% of Standard exhaustive time, and full reduction cuts expansions 3.4×, so ≤ 1.5× end to end.
+19. Exhaustive-enumeration scaling beyond 10 workers: the E-cores add little (flattens past 10 workers = P-cores). (For race, the static i mod THREADS assignment made E-core workers stragglers; dynamic chunks fixed that: −6.9%, round 6.)
 20. GPU batching of category DPs: rejected on paper (layers ~22 states, calls come one at a time from V1's branch and bound); see `RESEARCH_4d.md` §6.
+21. A global precompiled ZDD/MDD of the win function (rejected on paper, 2026-12-14). Each query would restrict it to (K, deck) and count by cardinality, at O(|DD| · m). The per-call rank DP is already a reduced, instance-restricted MDD of ≤ 290 nodes, with pruning by draws left and chip thresholds, which a global diagram can't do. The only decision-diagram idea that pays here is cross-call node sharing, which is step 12.1 (suffix memo). Its ceiling: the DP is ~46% of Standard exhaustive time, and full reduction cuts expansions 3.4×, so ≤ 1.5× end to end.
+22. **Interleaved memo slots** (key + value in one 32-byte slot, no separate used-byte array) for the `catP` table and the suffix memo: 3–4% *slower*. The 2 MB used-byte array stays in L2 and filters most probes.
+23. **Blockwise (vectorisable) zeta** for F and U: no gain (1.75 vs 1.80 s on the test action). Zeta is a small share now; the int32 NEON idea isn't worth it either.
+24. **Skipping the exhaustive solve of the first-by-p0 incumbent** (old next step 5): it costs only 1.5 s of 21.9 s over the 9 openings (7%) when it isn't the winner. Winner solves are 44% (unavoidable for an exact value), screening 35%, other non-winner solves 21%. Skipping would also weaken every screen.
+25. **Pruning draw subtrees that already win** in `exact_chance` (counting them analytically): immediately-winning draws take only 4% of an exhaustive solve, even at p_immediate 0.80 (Painted: 0.54 of 14.6 s; Checkered 0.17 of 5.2 s).
+26. **Information-relaxation upper bound** (Brown, Smith & Sun 2010; round 6). Bound = E over deck shuffles of max_K [p0(K) + 1{no immediate win}·V1(K ∪ X_K)], i.e. the clairvoyant value minus the zero-mean penalty 1{win} − p0(K). It is valid but loose: 0.72 vs exact 0.597 and 1.09 vs 0.86 at 2 discards (256 scenarios). An extra penalty λ·(1{K + next m+5 cards win} − P(K, m+5)) only loosens it (λ = 0.2 … 1.0 → 0.75 … 1.21). The max over ~200 keeps picks the luckiest; a penalty that removes that needs near-exact action values. Useless both for screening and for bracketing d ≥ 3 accuracy. (The mode is kept in the session scratchpad only.)
+27. **Star1/Star2 cutoffs inside exhaustive solves** (Ballard 1983; Hauk, Buro & Schaeffer 2004–06): rejected on arithmetic. Non-winning actions that reach an exhaustive solve trail by 0.26–1.75 pts at values ~0.6. With per-draw bound 1, a cutoff only fires after a fraction 1 − gap/(1 − v) ≥ 95.6% of the draws. That saves ≤ 4.4% of their 21% share (≤ ~0.6% overall) before the cost of coordinating the fork workers. A tighter per-draw bound costs about as much as V1 (item 5).
+28. **Blockwise zeta, re-timed on race d = 3** (round 6, where `set_state` is ~19%): +0.1% (1.275 vs 1.273 s, 6 interleaved reps), identical output. Still a tie.
 
 ---
 
 ## 10. Bugs already hit (how they were caught)
+- Suffix-memo descriptor packed in a u64: at cut 8 (7 ranks × 10 bits) it overflowed, distinct suffixes collided, and the test action came out 0.5183 instead of 0.5261. Caught by comparing values across cut ranks; fixed with a u128 descriptor. **Always compare exact values across a tuning knob's settings.**
+- `set_state_inc` aggregation table sized for keeps ≤ 7 cards; Painted keeps up to 9. Caught by reading the code before the Painted run; sized for 10.
 - Wheel straight flush: the run and `hA` were cleared too early → `validate`/`finddiff`. The collapse rules in 3.1 are the corrected ones.
 - Union vs intersection: `P_dp` with several categories is the union; treating it as an intersection gave negative probabilities.
 - Python slice edits deleted code once: **edit `v2.c` only by replacing exact, unique snippets with asserts** (the refactor did this).
@@ -421,14 +500,20 @@ Totals validated so far:
 
 Every step: prototype on an isolated replay first, require bitwise-equal values, port into `v2.c` by exact-snippet edits, then pass `tests/regress.sh` with an empty diff.
 
-0. **Painted: keep the cached `P_ie` path for ≥ 10-card final hands** (section 6, per-deck speed). If no pair of suits can both reach exactly 5, the flushes are disjoint and the current formula is exact; that is 97% of calls. Otherwise either keep the `P_dp` fallback, or subtract the pairwise term P(F_s ∩ F_t \ U) = P(F_s ∪ U) + P(F_t ∪ U) − P(U) − P(F_s ∪ F_t ∪ U), using a 2-suit DP. Check that `P_dp1`'s packing (drawn 4 bits, cnt 3 bits) and the `catP` keys hold for 10-card hands. Verify with `validate 800 10` and a Painted CERT golden. Expected: Painted ~250 s → roughly Standard-like times per opening (≥ 10×). It's the largest gain available on any deck that matters (Standard, Painted, Abandoned, Checkered; Plasma is deprioritised).
-1. **Cross-call suffix memo for the category DPs** (8, 4, 6). Forward DP down to a cut rank c ≈ 7, then backward integer counts W_c(state, draws left, exact descriptor of ranks ≤ c) from a global memo, computed top-down on a miss. Expected ~40% less DP time (~1.2–1.3× end to end); memo ~1M entries/worker. Bit-exact by the integer-count invariant; the memo must store full keys. Blank canonicalisation (proven) can normalise the descriptor.
-2. **Aggregated per-card corrections in `set_state_inc`:** precompute per action and per card x the moves of edges touching only x; fix multi-X edges explicitly. Target 0.54 → ~0.2 s. F stays bit-exact, U a superset.
-3. Table-driven flush/run transitions in `P_dp1` (branch removal), partial-direct addressing. ~1.1×.
-4. int32 NEON fused zeta for F and U (bit-exact on integers). 0.18 → ~0.05 s.
-5. Skip the exhaustive solve of the first-by-p0 incumbent when it isn't the winner (6 of 9 openings). This needs a certified incumbent threshold, e.g. a sampled lower confidence bound, and must keep the final value exact.
-6. Better screening for the exhaustive order (racing a top-20 shortlist with betting bounds).
-7. More reference data: exact/CERT values for Plasma, Abandoned and Painted openings. 3-discard work stays approximate (race).
-8. Checkered/Erratic in C need duplicate-card support (the DP conceptually supports copies via per-rank counts; masks don't).
+**Done in round 5** (section 6): the Painted `P_ie` path, Checkered in C, the suffix memo (RESEARCH_4d #1: DP −30%, not −40%), and aggregated `set_state_inc` corrections (#2). Result: 1.55× on the test action, 1.5× fully exact, 1.26× on CERT; Painted 9×.
+**Done in round 6:**
+- Exact path: lazy re-keying in V1, the nibble `catP` profiles, bet samples via `set_state_inc` + `P_ie`, the see-ahead bound via `P_ie`.
+- Approximate path: a ~5 s budgeted mode for 2–4 discards with an unbiased value and SE (3.9, 7.4). Its parts: parallel and Sequential Halving top level, leaf contexts, dynamic handout, exact leaves, P(m+5) top shortlist, lazy exact shortlist.
+- Reference data in `results/round5/`. Rejected with measurements: 9.22–28.
 
-Expected combined effect of 1 + 2 + 4: roughly 1.25 × 1.15 × 1.05 ≈ 1.5× on exhaustive solves (product of the per-item estimates; to be confirmed by the replay benchmarks B1–B4).
+0. **Approximate mode (3–4 discards), by measured leverage:**
+   - Leaf V1 is ~80% of the time, so every V1 speedup converts directly into more samples.
+   - The remaining d = 4 misses (≤ 0.44 pts) are top-level picks at ~100 re-score samples. Budget split (`RACE_FRAC`) and inner shortlists for d = 4 are untuned.
+   - Variance-adaptive allocation (SHAdaVar) or stratified sampling (9.11) now target 100% of the time, but the value SE is already 0.1–0.3 pts.
+1. **Painted (largest remaining cost):** its time is V1 on non-winning draws (~165 µs each: 17 exact keep evaluations and 164 catUB per state). Ideas:
+   - a bound between catUB and `P_exact`, e.g. catUB minus provable overlaps;
+   - its see-ahead bound for 15-card hands via inclusion–exclusion with triple terms (it uses the uncached 4-suit `P_dp` today: 2,042 calls, 20 CPU-s over 4 openings).
+2. Better screening for the exhaustive order (racing a top-20 shortlist with betting bounds), to cut non-winner exhaustive solves (21% of Standard CERT time, mostly near-ties).
+3. A specialised 2-group DP for the two-flush term at 11–14 cards (the see-ahead bound's remaining cost on Standard; ~6% of CERT).
+4. Table-driven flush/run transitions in `dp1_step` (branch removal). ~1.05×.
+5. Erratic in C needs per-type copy counts other than 2 (generalise the flush groups to arbitrary slots per (rank, suit)). Not one of the priority decks.

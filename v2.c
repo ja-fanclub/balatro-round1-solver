@@ -45,6 +45,7 @@ static int byRS[15][4];
 // sit in the C and D slots, so the groups are {0,2} and {1,3}. All flush logic counts cards per group.
 static int GROUPS = 0, NGRP = 4, GM[4] = {1, 2, 4, 8};
 static u64 SMASK[4];                       // card mask of each flush group
+static int RSH[15], NIB = 0;                // NIB: every rank's cards are one nibble, suit s = bit s (all .prob files); RSH[r] = shift
 static u64 *E;
 static u64 *EL; static int NEL;                // edge list scanned by set_state (all edges, or a per-action subset)
 static double Cb[80][80];
@@ -58,6 +59,11 @@ static void load(const char *path){
     memset(byRS, -1, sizeof byRS);
     for (int i = 0; i < NT; i++){ int r, s, c; if (fscanf(f, "%d %d %d", &r, &s, &c) != 3) exit(1);
         byRS[r][s] = i; }
+    { int k = 0; NIB = 1;
+      for (int r = 2; r <= 14; r++){ int any = 0; for (int s = 0; s < 4; s++) if (byRS[r][s] >= 0) any = 1;
+          RSH[r] = any ? 4 * k : -1;
+          for (int s = 0; s < 4; s++) if (any && byRS[r][s] != 4 * k + s) NIB = 0;
+          k += any; } }
     for (int i = 0; i < NT; i++) for (int g = 0; g < 4; g++) for (int r = 2; r <= 14; r++) for (int s = 0; s < 4; s++)
         if (byRS[r][s] == i && (GM[g] >> s & 1)) SMASK[g] |= 1ULL << i;
     E = malloc(NE * sizeof(u64));
@@ -312,7 +318,7 @@ static inline __attribute__((always_inline)) int dp1_step(int r, uint32_t key, i
 // and the per-rank card counts at ranks <= r (D1_desc[r]: kept, kept in group, group deck, other deck; 10 bits
 // per rank), so it is shared across calls. Integer counts: bit-identical to the forward sweep (see section 3).
 static int SUFCUT = 8;                              // env SUFCUT: memo below this rank (0 = off)
-#define SUFCAP (1 << 22)
+#define SUFCAP (1 << 20)                  // 25 MB; larger tables cost page faults in short-lived workers
 static u128 *skey; static double *sval; static unsigned char *sused; static int sfill = 0;
 long long suf_calls = 0, suf_miss = 0;
 static double sufW(int r, uint32_t st, int left){
@@ -553,6 +559,20 @@ static double catP(u64 K, int m, int which){          // which 0-3 suit, 4 ranks
     // per-(K, deck) profiles, recomputed only when K or the deck changes (P_ie / catUB call catP repeatedly)
     static u64 lK = ~0ULL, lR = ~0ULL; static u128 profC, profS; static u64 skm[4], srm[4]; static int snr[4];
     static u64 gkm[4], grm[4], goth[4]; static int gnr[4];                 // flush groups (Checkered)
+    if ((K != lK || Rm != lR) && NIB){ lK = K; lR = Rm; profC = profS = 0;   // fast path: one nibble per rank
+        u64 RK = Rm & ~K;
+        for (int s2 = 0; s2 < 4; s2++){ skm[s2] = srm[s2] = 0; }
+        for (int r = 2; r <= 14; r++){ if (RSH[r] < 0) continue;
+            int kn = (int)(K >> RSH[r]) & 15, rn = (int)(RK >> RSH[r]) & 15, kc = pc(kn), rc = pc(rn);
+            for (int s2 = 0; s2 < 4; s2++){ skm[s2] |= (u64)(kn >> s2 & 1) << (r-2); srm[s2] |= (u64)(rn >> s2 & 1) << (r-2); }
+            profC |= (u128)(kc | rc << 3) << (6 * (r - 2)); profS |= (u128)((kc > 0) | rc << 3) << (6 * (r - 2)); }
+        for (int s2 = 0; s2 < 4; s2++) snr[s2] = pc(srm[s2]);
+        if (GROUPS) for (int g = 0; g < NGRP; g++){ gkm[g] = grm[g] = goth[g] = 0; gnr[g] = 0;
+            for (int r = 2; r <= 14; r++){ if (RSH[r] < 0) continue;
+                int kn = (int)(K >> RSH[r]) & 15, rn = (int)(RK >> RSH[r]) & 15;
+                int kg = pc(kn & GM[g]), rg = pc(rn & GM[g]), ko = pc(kn & ~GM[g]), ro = pc(rn & ~GM[g]);
+                gkm[g] |= (u64)kg << (2 * (r - 2)); grm[g] |= (u64)rg << (2 * (r - 2)); gnr[g] += rg;
+                goth[g] |= (u64)(ko | ro << 2) << (4 * (r - 2)); } } }
     if (K != lK || Rm != lR){ lK = K; lR = Rm; profC = profS = 0;
         for (int s2 = 0; s2 < 4; s2++){ skm[s2] = srm[s2] = 0; snr[s2] = 0; }
         for (int r = 2; r <= 14; r++){ int kc = 0, rc = 0;
@@ -672,6 +692,12 @@ static double P_ie(u64 K, int m){
         }
     return t;
 }
+// See-ahead bound P(K, m+5): P_ie (cached terms) when it is exact for that hand size and deck, else P_dp.
+static int SEEIE = 1;                               // env SEEIE=0: always P_dp
+static double P_see(u64 K, int m){
+    if (SEEIE && !GROUPS && pc(K) + m < 15) return P_ie(K, m);
+    int sv = CAT; CAT = 0x3f; double v = P_dp(K, m); CAT = sv; return v;
+}
 // Exact upper bound: P(win) <= sum over categories of P(win in that category).
 static double catUB(u64 K, int m, double stop){
     double t = 0; catub_calls++;
@@ -689,12 +715,13 @@ static double catUB(u64 K, int m, double stop){
 }
 
 // ======================================================================= V1
-typedef struct { u64 K; int m; double ub; } Cand;
+typedef struct { u64 K; int m; int lvl; double ub; } Cand;   // lvl (V1 only): 1 = ub is the full catUB
 static int cmp_cand(const void *a, const void *b){ double x = ((Cand*)a)->ub, y = ((Cand*)b)->ub; return x < y ? 1 : x > y ? -1 : 0; }
 
 long long v1_calls = 0, v1_evals = 0;
-static int TOPK = 0;
-static int USE_CATUB = 1;                          // 0 = exact; k>0 = evaluate only the k best-bounded keeps
+static int TOPK = 0;                              // 0 = exact; k>0 = evaluate only the k best-bounded keeps
+static int USE_CATUB = 1;
+static int LAZYV1 = 1;                            // env LAZYV1=0: old order (lazy re-keying by full catUB is the default)
 
 static double V1(u64 H, u64 R, u64 *bestK){
     if (set_state(H, R)) return 1.0;
@@ -708,13 +735,33 @@ static double V1(u64 H, u64 R, u64 *bestK){
         ub /= binom(Ncur, m); if (ub > 1) ub = 1;
         if (ub <= 0) continue;
         u64 K = 0; for (int j = 0; j < HS; j++) if (kl >> j & 1) K |= 1ULL << hidx[j];
-        cs[nc].K = K; cs[nc].m = m; cs[nc].ub = ub; nc++;
+        cs[nc].K = K; cs[nc].m = m; cs[nc].ub = ub; cs[nc].lvl = 0; nc++;
     }
     // max-heap on ub: O(n) build, pop only as many keeps as the loop visits
     for (int i = nc / 2 - 1; i >= 0; i--){ int j = i; Cand x = cs[j];
         while (1){ int c = 2 * j + 1; if (c >= nc) break; if (c + 1 < nc && cs[c+1].ub > cs[c].ub) c++; if (cs[c].ub <= x.ub) break; cs[j] = cs[c]; j = c; }
         cs[j] = x; }
     double best = 0; u64 bk = 0; int hn = nc; Cand popped;
+    if (LAZYV1 && !TOPK){
+        // Lazy re-keying: a popped keep with only the loose F bound gets its full catUB (a valid, tighter bound) and
+        // goes back into the heap; keeps are evaluated exactly in order of the tighter bound. Stops when top <= best.
+        while (hn > 0){
+            Cand top = cs[0]; if (top.ub <= best) break;
+            { Cand x = cs[--hn]; int j = 0;
+              while (1){ int c = 2 * j + 1; if (c >= hn) break; if (c + 1 < hn && cs[c+1].ub > cs[c].ub) c++; if (cs[c].ub <= x.ub) break; cs[j] = cs[c]; j = c; }
+              if (hn) cs[j] = x; }
+            if (USE_CATUB && top.m >= 3 && !top.lvl){
+                double c = catUB(top.K, top.m, 2.0); if (c <= best) continue;
+                if (c < top.ub) top.ub = c; top.lvl = 1;
+                int j = hn++; while (j > 0){ int p = (j - 1) / 2; if (cs[p].ub >= top.ub) break; cs[j] = cs[p]; j = p; } cs[j] = top;
+                continue; }
+            v1_evals++;
+            double p = P_exact(top.K, top.m);
+            if (p > best){ best = p; bk = top.K; }
+        }
+        if (bestK) *bestK = bk;
+        return best;
+    }
     for (int i = 0; i < nc; i++){
         { Cand top = cs[0]; Cand x = cs[--hn]; int j = 0;               // pop max into slot hn, read it as cs[i] below
           while (1){ int c = 2 * j + 1; if (c >= hn) break; if (c + 1 < hn && cs[c+1].ub > cs[c].ub) c++; if (cs[c].ub <= x.ub) break; cs[j] = cs[c]; j = c; }
@@ -747,6 +794,56 @@ static int COND = 0;                            // conditional sampling (needs p
 long long race_v1 = 0;
 
 static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused);
+static double RACE_BUDGET = 0;                    // env RACE_BUDGET (s): top level stops doubling once the next round won't fit
+static int RACE_PROXY_TOP = 5;                    // env RACE_PROXY_TOP=k: top-level shortlist (d >= 3) by P(K, m + k), 0 = p0; computed in parallel
+static int RACE_SH = 0;                           // env RACE_SH=1: fixed-budget Sequential Halving at the top level (needs RACE_BUDGET)
+static int RESCORE_TOP = 0, RESCORE_IN = 0;     // env RESCORE / RESCORE_IN: fresh draws to re-score the chosen action (top / inner levels)
+static double RACE_SE = 0, RACE_RAW = 0, RACE_FRAC = 0.7; static int RACE_NRS = 0;   // RESCORE=-1: re-score with the budget left after racing (RACE_FRAC of it)
+static int LAZYPROXY = 1;                         // env LAZYPROXY=0: compute p0 for every keep
+static int RACEPROXY_DP = 0;                      // env RACEPROXY_DP=1: old generic P_dp proxy
+static double sample_value(u64 K, u64 R, int m, int d, u64 seed, int s);
+// Top-level samples in parallel: item i = (action ia[i], sample is_[i]); worker w takes i = w mod nw. Every sample has its
+// own seeded stream, so the values (and the race) do not depend on THREADS.
+static int NWORK;
+// Leaf context for a d = 2 race action K: its samples are V1(K u X, R \ X), so incremental set_state (and P_ie)
+// applies exactly as in CERT's bet samples. EL is narrowed to the edges inside K u R while the context is on.
+static int RACE_DYN = 1;                          // env RACE_DYN=0: static i mod THREADS item assignment
+static int RACE_INC = 1;                          // env RACE_INC=0: full set_state + DFS counter at the leaves
+static u64 *LC_sub, *LC_saveEL; static int LC_saveNEL, LC_sv, LC_on = 0;
+static void enum_ctx_set(u64 K, u64 R, u64 *sub, int ns); static void enum_ctx_clear(void);
+static void leaf_on(u64 K, u64 R){
+    if (!RACE_INC || LC_on) return;
+    LC_sub = malloc(NE * sizeof(u64)); int ns = 0; for (int i = 0; i < NE; i++) if (!(E[i] & ~(K | R))) LC_sub[ns++] = E[i];
+    LC_saveEL = EL; LC_saveNEL = NEL; EL = LC_sub; NEL = ns; LC_sv = DFS_MAX_M; DFS_MAX_M = 0;
+    enum_ctx_set(K, R, LC_sub, ns); LC_on = 1;
+}
+static void leaf_off(void){
+    if (!LC_on) return;
+    enum_ctx_clear(); DFS_MAX_M = LC_sv; EL = LC_saveEL; NEL = LC_saveNEL; free(LC_sub); LC_on = 0;
+}
+static void race_parallel(Cand *cs, int *ia, int *is_, int n, u64 R, int d, u64 seed, double *val, int stride){
+    if (!n) return;
+    double *sh = mmap(NULL, (n + 66) * sizeof(double), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    long long *cnt = (long long*)(sh + n); long long *next = cnt + 65; *next = 0;
+    int nw = NWORK < n ? NWORK : n; pid_t pids[64]; fflush(stdout); fflush(stderr);
+    for (int w = 0; w < nw; w++){ pid_t p = fork(); if (p < 0){ perror("fork"); exit(4); }
+        if (p == 0){ long long v0 = race_v1;
+            int cur = -1;
+            if (RACE_DYN){                                    // dynamic: contiguous chunks from a shared counter (no E-core stragglers)
+                int ch = n / (nw * 8); if (ch < 1) ch = 1;
+                while (1){ long long i0 = __atomic_fetch_add(next, ch, __ATOMIC_RELAXED); if (i0 >= n) break;
+                    for (long long i = i0; i < i0 + ch && i < n; i++){ if (d == 2 && ia[i] != cur){ leaf_off(); cur = ia[i]; leaf_on(cs[cur].K, R); }
+                        sh[i] = sample_value(cs[ia[i]].K, R, cs[ia[i]].m, d, seed, is_[i]); } }
+            } else
+            for (int i = w; i < n; i += nw){ if (d == 2 && ia[i] != cur){ leaf_off(); cur = ia[i]; leaf_on(cs[cur].K, R); }
+                sh[i] = sample_value(cs[ia[i]].K, R, cs[ia[i]].m, d, seed, is_[i]); }
+            leaf_off();
+            cnt[w] = race_v1 - v0; _exit(0); }
+        pids[w] = p; }
+    for (int w = 0; w < nw; w++){ int st; waitpid(pids[w], &st, 0); if (!WIFEXITED(st) || WEXITSTATUS(st)){ fprintf(stderr, "race worker failed\n"); exit(4); } race_v1 += cnt[w]; }
+    for (int i = 0; i < n; i++) val[ia[i] * stride + is_[i]] = sh[i];
+    munmap(sh, (n + 66) * sizeof(double));
+}
 
 static double sample_value(u64 K, u64 R, int m, int d, u64 seed, int s){
     int cards[64], n = 0; for (int c = 0; c < 64; c++) if (R >> c & 1) cards[n++] = c;
@@ -765,30 +862,117 @@ static double sample_value(u64 K, u64 R, int m, int d, u64 seed, int s){
 static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
     if (d == 1){ int save = TOPK; TOPK = RC[1].v1topk; double v = V1(H, R, bestK); TOPK = save; return v; }
     for (int i = 0; i < NE; i++) if ((E[i] & ~H) == 0) return 1.0;
+    double t_race0 = now();                                       // the budget counts the shortlist too
     RaceCfg c = RC[d];
     int hs = pc(H), hi[16], n = 0; for (int q = 0; q < 64; q++) if (H >> q & 1) hi[n++] = q;
     Cand cs[1024]; int nc = 0;
-    u64 saveR = Rm; int saveN = Ncur; Rm = R; Ncur = pc(R);
+    u64 saveR = Rm; int saveN = Ncur;
+    if (bestK && RACE_PROXY_TOP > 0 && c.proxy_extra == 0){
+        // Top level only: rank keeps by P(win within m + k cards) (more discards follow, so the immediate p0 matters
+        // less); the shortlisted keeps keep exact p0 in ub for COND.
+        Rm = R; Ncur = pc(R);
+        for (int kl = 0; kl < (1 << hs) - 1; kl++){ int k = __builtin_popcount(kl); if (k < hs - 5) continue;
+            u64 K = 0; for (int j = 0; j < hs; j++) if (kl >> j & 1) K |= 1ULL << hi[j];
+            cs[nc].K = K; cs[nc].m = hs - k; nc++; }
+        int pk = d >= 3 ? RACE_PROXY_TOP : 0;                    // d = 2: p0 (measured best there, 7.2)
+        double *pv = mmap(NULL, nc * sizeof(double), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+        int nw = NWORK < nc ? NWORK : nc; pid_t pids[64]; fflush(stdout); fflush(stderr);
+        for (int w = 0; w < nw; w++){ pid_t pp = nw > 1 ? fork() : 0;
+            if (pp == 0){ for (int i = w; i < nc; i += nw) pv[i] = P_see(cs[i].K, cs[i].m + pk); if (nw > 1) _exit(0); break; }
+            pids[w] = pp; }
+        if (nw > 1) for (int w = 0; w < nw; w++){ int st; waitpid(pids[w], &st, 0); }
+        for (int i = 0; i < nc; i++) cs[i].ub = pv[i];
+        munmap(pv, nc * sizeof(double));
+        qsort(cs, nc, sizeof(Cand), cmp_cand);
+        int A_ = c.shortlist && c.shortlist < nc ? c.shortlist : nc;
+        for (int a = 0; a < A_; a++) cs[a].ub = P_see(cs[a].K, cs[a].m);
+        nc = A_;
+    } else
+    if (LAZYPROXY && c.proxy_extra == 0 && c.shortlist > 0){
+        // Exact top-`shortlist` keeps by p0 without computing p0 for all of them: every keep gets the union bound from
+        // F (one set_state), keeps are popped in bound order and get their exact p0 (P_see) only while that bound can
+        // still beat the current shortlist. Same shortlist as the full sort (up to exact ties).
+        set_state(H, R);
+        Cand all[1024]; int na_ = 0, S = 1 << HS;
+        for (int kl = 0; kl < S - 1; kl++){ int k = __builtin_popcount(kl); if (k < hs - 5) continue;
+            int m = hs - k; double ub = 0; for (int j = 1; j <= m; j++) ub += F[kl][j] * binom(Ncur - j, m - j);
+            ub /= binom(Ncur, m); if (ub > 1) ub = 1;
+            u64 K = 0; for (int j = 0; j < HS; j++) if (kl >> j & 1) K |= 1ULL << hidx[j];
+            all[na_].K = K; all[na_].m = m; all[na_].ub = ub; all[na_].lvl = 0; na_++; }
+        qsort(all, na_, sizeof(Cand), cmp_cand);
+        Rm = R; Ncur = pc(R);
+        const int A_ = c.shortlist;                                  // cs[0..nc) = best exact p0 so far, descending
+        for (int i = 0; i < na_; i++){
+            if (nc == A_ && all[i].ub <= cs[A_ - 1].ub) break;          // bounds are sorted: nothing later can enter
+            Cand x = all[i]; x.ub = P_see(x.K, x.m);
+            int j; if (nc < A_) j = nc++; else if (x.ub > cs[A_ - 1].ub) j = A_ - 1; else continue;
+            while (j > 0 && cs[j-1].ub < x.ub){ cs[j] = cs[j-1]; j--; } cs[j] = x; }
+    } else {
+    Rm = R; Ncur = pc(R);
     for (int kl = 0; kl < (1 << hs) - 1; kl++){
         int k = __builtin_popcount(kl); if (k < hs - 5) continue;
         u64 K = 0; for (int j = 0; j < hs; j++) if (kl >> j & 1) K |= 1ULL << hi[j];
         int m = hs - k; cs[nc].K = K; cs[nc].m = m;
-        cs[nc].ub = P_dp(K, m + c.proxy_extra); nc++;          // proxy: P(win right after this draw [+extra])
+        cs[nc].ub = RACEPROXY_DP ? P_dp(K, m + c.proxy_extra) : P_see(K, m + c.proxy_extra); nc++;   // proxy: P(win right after this draw [+extra]), cached P_ie when exact
+    }
+    qsort(cs, nc, sizeof(Cand), cmp_cand);
     }
     Rm = saveR; Ncur = saveN;
-    qsort(cs, nc, sizeof(Cand), cmp_cand);
     int A = c.shortlist && c.shortlist < nc ? c.shortlist : nc;
-    if (A == 1){ if (bestK) *bestK = cs[0].K; double t = 0; for (int s = 0; s < c.n0; s++) t += sample_value(cs[0].K, R, cs[0].m, d, seed, s);
+    if (A == 1){ if (bestK) *bestK = cs[0].K; double t = 0; if (d == 2) leaf_on(cs[0].K, R); for (int s = 0; s < c.n0; s++) t += sample_value(cs[0].K, R, cs[0].m, d, seed, s); leaf_off();
         t /= c.n0; return COND ? cs[0].ub + (1 - cs[0].ub) * t : t; }
     double *val = calloc((size_t)A * c.nmax, sizeof(double)); int alive[1024], na = A, done = 0, nn = c.n0;
     for (int a = 0; a < A; a++) alive[a] = 1;
     int lead = 0;
+    double t_start = t_race0;
+    if (bestK && RACE_SH && RACE_BUDGET > 0){
+        // Fixed-budget Sequential Halving (Karnin, Koren & Somekh 2013): ceil(log2 A) rounds with equal time; every
+        // survivor gets the same sample indices (common random numbers), the better half by mean goes on.
+        int rounds = 0; while ((1 << rounds) < A) rounds++; if (!rounds) rounds = 1;
+        double tr = RACE_FRAC * RACE_BUDGET / rounds; static int ia[1 << 20], is_[1 << 20];
+        double last_dt = 0; int last_items = 0, P = NWORK > 1 ? NWORK : 1;
+        for (int r = 0; r < rounds && na > 1; r++){
+            double t0 = now();
+            if (r > 0 && last_items){                             // would one more batch overrun the racing share? stop
+                int nb_ = (2 * P) / na; if (nb_ < 1) nb_ = 1;
+                double est = last_dt * (double)((na * nb_ + P - 1) / P) / (double)((last_items + P - 1) / P);
+                if (now() - t_start + est > RACE_FRAC * RACE_BUDGET) break; }
+            while (done < c.nmax){
+                int nb = (NWORK > 1 ? 2 * NWORK : 8) / na; if (nb < 1) nb = 1; if (done + nb > c.nmax) nb = c.nmax - done;
+                double tb = now(); int nitems = 0;
+                for (int a = 0; a < A; a++) if (alive[a]) for (int s = done; s < done + nb; s++){ ia[nitems] = a; is_[nitems] = s; nitems++; }
+                if (NWORK > 1) race_parallel(cs, ia, is_, nitems, R, d, seed, val, c.nmax);
+                else { int cur = -1; for (int i = 0; i < nitems; i++){ if (d == 2 && ia[i] != cur){ leaf_off(); cur = ia[i]; leaf_on(cs[cur].K, R); }
+                    val[ia[i] * c.nmax + is_[i]] = sample_value(cs[ia[i]].K, R, cs[ia[i]].m, d, seed, is_[i]); } leaf_off(); }
+                if (COND) for (int i = 0; i < nitems; i++){ double *x = &val[ia[i] * c.nmax + is_[i]]; *x = cs[ia[i]].ub + (1 - cs[ia[i]].ub) * *x; }
+                done += nb; double dt = now() - tb; last_dt = dt; last_items = nitems;
+                if (now() - t0 + dt > tr) break; }                       // at least one batch per round
+            double mean[1024]; int ord[1024], no = 0;
+            for (int a = 0; a < A; a++) if (alive[a]){ double t = 0; for (int q = 0; q < done; q++) t += val[a*c.nmax+q]; mean[a] = t / done; ord[no++] = a; }
+            for (int i = 1; i < no; i++){ int x = ord[i], j = i; while (j > 0 && mean[ord[j-1]] < mean[x]){ ord[j] = ord[j-1]; j--; } ord[j] = x; }
+            int keep = (no + 1) / 2; if (r == rounds - 1) keep = 1;
+            for (int i = keep; i < no; i++){ alive[ord[i]] = 0; na--; }
+            lead = ord[0];
+        }
+        if (na > 1){ double bm = -1; for (int a = 0; a < A; a++) if (alive[a]){   // stopped early: leader by mean
+            double t = 0; for (int q = 0; q < done; q++) t += val[a*c.nmax+q]; t /= done; if (t > bm){ bm = t; lead = a; } } }
+    } else
     while (1){
-        for (int a = 0; a < A; a++) if (alive[a]) for (int s = done; s < nn; s++){
-            double v = sample_value(cs[a].K, R, cs[a].m, d, seed, s);
-            if (COND) v = cs[a].ub + (1 - cs[a].ub) * v;          // unbiased: E = p0 + (1-p0) E[V | no win]
+        double t_round = now(); int nitems = 0;
+        if (bestK && NWORK > 1){                                   // top level: samples in parallel (fork pool)
+            static int ia[1 << 20], is_[1 << 20];
+            for (int a = 0; a < A; a++) if (alive[a]) for (int s = done; s < nn; s++){ ia[nitems] = a; is_[nitems] = s; nitems++; }
+            race_parallel(cs, ia, is_, nitems, R, d, seed, val, c.nmax);
+        } else
+        for (int a = 0; a < A; a++) if (alive[a]){ if (d == 2) leaf_on(cs[a].K, R);
+            for (int s = done; s < nn; s++){
+            double v = sample_value(cs[a].K, R, cs[a].m, d, seed, s); nitems++;
             val[a * c.nmax + s] = v; }
+            leaf_off(); }
+        if (COND) for (int a = 0; a < A; a++) if (alive[a]) for (int s = done; s < nn; s++)
+            val[a * c.nmax + s] = cs[a].ub + (1 - cs[a].ub) * val[a * c.nmax + s];   // unbiased: E = p0 + (1-p0) E[V | no win]
         done = nn;
+        double per_item = nitems ? (now() - t_round) / nitems : 0;
         double bm = -1; for (int a = 0; a < A; a++) if (alive[a]){ double t = 0; for (int s = 0; s < done; s++) t += val[a*c.nmax+s]; t /= done; if (t > bm){ bm = t; lead = a; } }
         for (int a = 0; a < A; a++) if (alive[a] && a != lead){
             double mu = 0, sq = 0; for (int s = 0; s < done; s++){ double x = val[a*c.nmax+s] - val[lead*c.nmax+s]; mu += x; sq += x*x; }
@@ -796,7 +980,9 @@ static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
             if (mu + c.z * sqrt(var / done) < 0){ alive[a] = 0; na--; }
         }
         if (na == 1 || done >= c.nmax) break;
-        nn = done * 2 > c.nmax ? c.nmax : done * 2;
+        int nn2 = done * 2 > c.nmax ? c.nmax : done * 2;
+        if (bestK && RACE_BUDGET > 0 && now() - t_start + per_item * na * (nn2 - done) > RACE_FRAC * RACE_BUDGET) break;   // time budget (top level)
+        nn = nn2;
     }
     if (getenv("RACE_DUMP") && bestK) for (int a = 0; a < A; a++){       // top level only
         int ns = alive[a] ? done : 0; double t = 0; for (int s = 0; s < done; s++) t += val[a*c.nmax+s];
@@ -804,6 +990,34 @@ static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
     double t = 0; for (int s = 0; s < done; s++) t += val[lead*c.nmax+s];
     free(val);
     if (bestK) *bestK = cs[lead].K; if (nused) *nused = done;
+    int rs = bestK ? RESCORE_TOP : RESCORE_IN;
+    if (bestK) RACE_RAW = t / done;
+    if (rs != 0){
+        // Re-score the chosen action on fresh draws (independent of the selection): removes the winner's-curse bias of
+        // the in-sample mean. With RESCORE_IN at the inner levels too, the value is an unbiased estimate of the value of
+        // the policy actually played, hence (in expectation) a lower bound on the optimum.
+        u64 seed2 = mix(seed ^ 0x5eed5eedULL); double *rv;
+        if (rs < 0){                                           // top level, budget mode: batches until the budget is used
+            int cap = 1 << 16, b = (NWORK > 1 ? NWORK : 1) * (RACE_BUDGET > 0 && d >= 4 ? 1 : 4), n = 0; rv = malloc(cap * sizeof(double));
+            int *ia = calloc(cap, sizeof(int)), *is_ = malloc(cap * sizeof(int));
+            while (n + b <= cap){ double tb = now();
+                for (int i = 0; i < b; i++) is_[n + i] = n + i;
+                if (NWORK > 1) race_parallel(cs + lead, ia + n, is_ + n, b, R, d, seed2, rv, 1);
+                else { if (d == 2) leaf_on(cs[lead].K, R); for (int i = 0; i < b; i++) rv[n + i] = sample_value(cs[lead].K, R, cs[lead].m, d, seed2, n + i); leaf_off(); }
+                n += b; double dt = now() - tb;
+                if (n >= (RACE_BUDGET > 0 ? b : 2 * b) && (RACE_BUDGET <= 0 || now() - t_start + dt > RACE_BUDGET)) break; }
+            free(ia); free(is_); rs = n;
+        } else { rv = malloc(rs * sizeof(double));
+        if (bestK && NWORK > 1){ int *ia = calloc(rs, sizeof(int)), *is_ = malloc(rs * sizeof(int));
+            for (int i = 0; i < rs; i++) is_[i] = i;
+            race_parallel(cs + lead, ia, is_, rs, R, d, seed2, rv, 1); free(ia); free(is_); }
+        else { if (d == 2) leaf_on(cs[lead].K, R); for (int i = 0; i < rs; i++) rv[i] = sample_value(cs[lead].K, R, cs[lead].m, d, seed2, i); leaf_off(); } }
+        if (bestK) RACE_NRS = rs;
+        double mu = 0, sq = 0;
+        for (int i = 0; i < rs; i++){ double v = COND ? cs[lead].ub + (1 - cs[lead].ub) * rv[i] : rv[i]; mu += v; sq += v * v; }
+        mu /= rs; if (bestK) RACE_SE = rs > 1 ? sqrt(fmax(sq / rs - mu * mu, 0) / (rs - 1)) : 0;
+        free(rv); return mu;
+    }
     return t / done;
 }
 
@@ -835,7 +1049,7 @@ static inline u64 copy_canon(u64 X, u64 P, int *k){
 }
 long long ex_v1 = 0, ex_orbits = 0;
 // exact E_X V1(K u X, R \ X); stab = automorphisms fixing H and K
-static int NWORK = 1;                           // worker processes for exact_chance (env THREADS)
+static int NWORK = 1;                           // worker processes (env THREADS): exact_chance, CERT, race top level
 static double exact_chance_part(u64 H, u64 K, u64 R, int m, int *stab, int ns, int wk, int nw, double out[5]);
 static double exact_chance(u64 H, u64 K, u64 R, int m, int *stab, int ns, double *nwin){
     double acc[5] = {0,0,0,0,0};                // tot, wsum, wins, orbits, v1 calls
@@ -871,10 +1085,11 @@ static double exact_chance_part(u64 H, u64 K, u64 R, int m, int *stab, int ns, i
     u64 *saveEL = EL; int saveNEL = NEL; EL = sub; NEL = ns2;
     enum_ctx_set(K, R, sub, ns2);
     double tot = 0, wsum = 0, wins = 0; long long it = 0; double t0 = now(), total = binom(n, m);
-    if (getenv("PROGRESS") && wk == 0) fprintf(stderr, "   enumerating %.0f draws, |Stab| = %d\n", total, ns);
+    const int progress = getenv("PROGRESS") && wk == 0;
+    if (progress) fprintf(stderr, "   enumerating %.0f draws, |Stab| = %d\n", total, ns);
     while (1){
         long long blk = it++ >> 8;
-        if (getenv("PROGRESS") && wk == 0 && it % 200000 == 0) fprintf(stderr, "     %lld/%.0f draws, %.0fs, orbits %lld\n", it, total, now() - t0, ex_orbits);
+        if (progress && it % 200000 == 0) fprintf(stderr, "     %lld/%.0f draws, %.0fs, orbits %lld\n", it, total, now() - t0, ex_orbits);
         if (blk % nw != wk) goto next;
         u64 X = 0; for (int i = 0; i < m; i++) X |= 1ULL << cards[idx[i]];
         int canon = 1, fix = 0, ck = 0;
@@ -911,7 +1126,7 @@ static void act_screen(u64 K, u64 R, int m, double p0, double best, ActRes *r){
     Rm = R; Ncur = pc(R); r->ub = 1; r->est = p0;
     if (catUB(K, m + 5, best) <= best){ r->status = 1; return; }
     Rm = R; Ncur = pc(R);
-    double ub = P_dp(K, m + 5); r->ub = ub;
+    double ub = P_see(K, m + 5); r->ub = ub;
     if (ub <= best){ r->status = 2; return; }
     cert_bet(K, R, m, p0, best, r);
 }
@@ -920,6 +1135,7 @@ static void act_screen(u64 K, u64 R, int m, double p0, double best, ActRes *r){
 // capital >= 1/delta errs with prob <= delta at any stopping time. Sample i uses its own seeded stream
 // (shared with bet_values), so results do not depend on THREADS.
 static long long BET_MAXN = 1024;
+static int BETDFS = 0;                          // env BETDFS: DFS_MAX_M for bet samples (0 = incremental set_state + P_ie)
 static void cert_bet(u64 K, u64 R, int m, double p0, double best, ActRes *r){
     r->s = r->s2 = 0; r->n = 0; r->status = 0; r->ub = 1; r->est = p0;
     double thr = (best - p0) / (1 - p0);
@@ -928,7 +1144,7 @@ static void cert_bet(u64 K, u64 R, int m, double p0, double best, ActRes *r){
     int cards[64], n = 0; for (int c = 0; c < 64; c++) if (R >> c & 1) cards[n++] = c;
     u64 *sub = malloc(NE * sizeof(u64)); int ns2 = 0; for (int i = 0; i < NE; i++) if (!(E[i] & ~(K | R))) sub[ns2++] = E[i];
     u64 *saveEL = EL; int saveNEL = NEL; EL = sub; NEL = ns2;
-    int sv = DFS_MAX_M; DFS_MAX_M = 3;
+    int sv = DFS_MAX_M; DFS_MAX_M = BETDFS; if (!BETDFS) enum_ctx_set(K, R, sub, ns2);
     double logcap = 0, target = log(1 / CERT_DELTA), cap = 0.5 / (1 - thr);
     double pm = thr, pv = 0.25, pw = 1;                          // prior pseudo-observation for lambda only
     u64 seed = 0xC0FFEEULL ^ K;
@@ -948,7 +1164,7 @@ static void cert_bet(u64 K, u64 R, int m, double p0, double best, ActRes *r){
         if (r->n >= 256 && p0 + (1 - p0) * r->s / r->n > best - 0.002) break;   // near-tie: solve exhaustively
     }
     r->est = p0 + (1 - p0) * r->s / (r->n ? r->n : 1); r->ub = logcap; r->logcap = logcap;   // ub field holds log-capital in bet mode
-    DFS_MAX_M = sv; EL = saveEL; NEL = saveNEL; free(sub);
+    if (!BETDFS) enum_ctx_clear(); DFS_MAX_M = sv; EL = saveEL; NEL = saveNEL; free(sub);
 }
 // values x_i (conditional draws, same stream as cert_bet) for i in [i0, i1), computed by all workers
 static void bet_values(u64 K, u64 R, int m, long long i0, long long i1, double *out){
@@ -958,7 +1174,7 @@ static void bet_values(u64 K, u64 R, int m, long long i0, long long i1, double *
         if (p == 0){
             int cards[64], n = 0; for (int c = 0; c < 64; c++) if (R >> c & 1) cards[n++] = c;
             u64 *sub = malloc(NE * sizeof(u64)); int ns2 = 0; for (int i = 0; i < NE; i++) if (!(E[i] & ~(K | R))) sub[ns2++] = E[i];
-            EL = sub; NEL = ns2; DFS_MAX_M = 3; u64 seed = 0xC0FFEEULL ^ K;
+            EL = sub; NEL = ns2; DFS_MAX_M = BETDFS; if (!BETDFS) enum_ctx_set(K, R, sub, ns2); u64 seed = 0xC0FFEEULL ^ K;
             for (long long i = i0 + w; i < i1; i += nw){
                 u64 st = mix(seed ^ (0x51ED27ULL * (u64)(i + 1))), X;
                 while (1){ int p2[64]; memcpy(p2, cards, n * sizeof(int)); X = 0;
@@ -1092,7 +1308,7 @@ static double exact2(u64 H, u64 *bestK, int *n_exact, int *n_pruned_cat, int *n_
             double cub = catUB(K, m + 5, best);          // clairvoyant bound, split by category (cheap)
             if (cub <= best){ (*n_pruned_cat)++; continue; }
             Rm = R; Ncur = pc(R);
-            double ub = P_dp(K, m + 5);                  // clairvoyant bound (exact DP)
+            double ub = P_see(K, m + 5);                 // clairvoyant bound (exact)
             if (ub <= best){ (*n_pruned_full)++; continue; }
         }
         int stab[200], ns = 0;
@@ -1127,6 +1343,19 @@ int main(int argc, char **argv){
     load(argv[1]); const char *mode = argv[2];
     if (getenv("CATPROF")) CATPROF = 1;
     if (getenv("NODP1")) USE_DP1 = 0;
+    if (getenv("RACE_BUDGET")) RACE_BUDGET = atof(getenv("RACE_BUDGET"));
+    if (getenv("RACE_FRAC")) RACE_FRAC = atof(getenv("RACE_FRAC"));
+    if (getenv("RACE_INC")) RACE_INC = atoi(getenv("RACE_INC"));
+    if (getenv("RACE_DYN")) RACE_DYN = atoi(getenv("RACE_DYN"));
+    if (getenv("RACE_PROXY_TOP")) RACE_PROXY_TOP = atoi(getenv("RACE_PROXY_TOP"));
+    if (getenv("RACE_SH")) RACE_SH = atoi(getenv("RACE_SH"));
+    if (getenv("RESCORE")) RESCORE_TOP = atoi(getenv("RESCORE"));
+    if (getenv("RESCORE_IN")) RESCORE_IN = atoi(getenv("RESCORE_IN"));
+    if (getenv("LAZYPROXY")) LAZYPROXY = atoi(getenv("LAZYPROXY"));
+    if (getenv("RACEPROXY_DP")) RACEPROXY_DP = atoi(getenv("RACEPROXY_DP"));
+    if (getenv("LAZYV1")) LAZYV1 = atoi(getenv("LAZYV1"));
+    if (getenv("SEEIE")) SEEIE = atoi(getenv("SEEIE"));
+    if (getenv("BETDFS")) BETDFS = atoi(getenv("BETDFS"));
     if (getenv("BET_MAXN")) BET_MAXN = atoll(getenv("BET_MAXN"));
     if (getenv("CERT")) CERT_DELTA = atof(getenv("CERT"));
     if (getenv("SUFCUT")) SUFCUT = atoi(getenv("SUFCUT")); if (SUFCUT > 9) SUFCUT = 9;   // key: 10 bits/rank, 128 bits total
@@ -1155,11 +1384,42 @@ int main(int argc, char **argv){
         for (int q = 2; q <= d; q++){ RC[q].shortlist = atoi(argv[a++]); RC[q].n0 = atoi(argv[a++]); RC[q].nmax = atoi(argv[a++]);
             RC[q].proxy_extra = atoi(argv[a++]); RC[q].z = atof(argv[a++]); }
         RC[1].v1topk = atoi(argv[a++]);
-        u64 H;
+        u64 H, seed0 = getenv("SEED") ? strtoull(getenv("SEED"), 0, 10) : 4242;
+        int withR = getenv("RACE_R") != NULL;                // RACE_R=1: stdin "H R" pairs (any draw pile, e.g. mid-round)
         while (scanf("%" SCNu64, &H) == 1){
-            u64 R = ((1ULL << NT) - 1) & ~H, K; int nu = 0; race_v1 = 0;
-            double t0 = now(); double v = race(H, R, d, 4242, &K, &nu);
-            printf("%" PRIu64 " %.6f %" PRIu64 " %.3f %d %lld\n", H, v, K, now() - t0, nu, race_v1); fflush(stdout);
+            u64 R = ((1ULL << NT) - 1) & ~H, K = 0; int nu = 0; race_v1 = 0;
+            if (withR && scanf("%" SCNu64, &R) != 1) break;
+            double t0 = now(); double v = race(H, R, d, seed0, &K, &nu);
+            if (RESCORE_TOP) printf("%" PRIu64 " %.6f %" PRIu64 " %.3f %d %lld se %.6f raw %.6f nrs %d\n", H, v, K, now() - t0, nu, race_v1, RACE_SE, RACE_RAW, RACE_NRS);
+            else printf("%" PRIu64 " %.6f %" PRIu64 " %.3f %d %lld\n", H, v, K, now() - t0, nu, race_v1);
+            fflush(stdout);
+        }
+    } else if (!strcmp(mode, "evalK")){                // race args, then stdin lines "H K1 K2 ...": value of each keep under the
+        int d = atoi(argv[3]), a = 4; COND = getenv("COND") != NULL;   // race policy below it, on common fresh draws (paired)
+        for (int q = 2; q <= d; q++){ RC[q].shortlist = atoi(argv[a++]); RC[q].n0 = atoi(argv[a++]); RC[q].nmax = atoi(argv[a++]);
+            RC[q].proxy_extra = atoi(argv[a++]); RC[q].z = atof(argv[a++]); }
+        RC[1].v1topk = atoi(argv[a++]);
+        int n = getenv("NEVAL") ? atoi(getenv("NEVAL")) : 1024; u64 seed = getenv("SEED") ? strtoull(getenv("SEED"), 0, 10) : 777;
+        char line[4096];
+        while (fgets(line, sizeof line, stdin)){
+            u64 v[32]; int nv = 0; char *pp = line, *e;
+            while (nv < 32){ u64 x = strtoull(pp, &e, 10); if (e == pp) break; v[nv++] = x; pp = e; }
+            if (nv < 2) continue;
+            u64 H = v[0], R = ((1ULL << NT) - 1) & ~H; double t0 = now();
+            static double val[32][1 << 16]; int *ia = calloc(n, sizeof(int)), *is_ = malloc(n * sizeof(int));
+            for (int i = 0; i < n; i++) is_[i] = i;
+            for (int k = 1; k < nv; k++){ Cand c; c.K = v[k]; c.m = pc(H) - pc(v[k]); c.lvl = 0;
+                Rm = R; Ncur = pc(R);                              // sampling below changes Rm (serial path)
+                c.ub = COND ? P_see(c.K, c.m) : 0; Rm = R; Ncur = pc(R);
+                if (NWORK > 1) race_parallel(&c, ia, is_, n, R, d, seed, val[k], 1);
+                else for (int i = 0; i < n; i++) val[k][i] = sample_value(c.K, R, c.m, d, seed, i);
+                if (COND) for (int i = 0; i < n; i++) val[k][i] = c.ub + (1 - c.ub) * val[k][i]; }
+            printf("%" PRIu64, H);
+            for (int k = 1; k < nv; k++){ double mu = 0, sq = 0, dm = 0, dq = 0;
+                for (int i = 0; i < n; i++){ double x = val[k][i], y = x - val[1][i]; mu += x; sq += x*x; dm += y; dq += y*y; }
+                mu /= n; dm /= n;
+                printf("  K%d %" PRIu64 " %.6f se %.6f diff %+.6f se %.6f", k, v[k], mu, sqrt(fmax(sq/n - mu*mu, 0)/(n-1)), dm, sqrt(fmax(dq/n - dm*dm, 0)/(n-1))); }
+            printf("  %.1fs\n", now() - t0); fflush(stdout); free(ia); free(is_);
         }
     } else if (!strcmp(mode, "catcheck")){             // fast category DPs vs the same categories on the full-card path
         int n = atoi(argv[3]); double md = 0;

@@ -1,6 +1,8 @@
 # Round 4d: speeding up exhaustive evaluation (research and experiment plan)
 
-Status: research only. **`v2.c` was not modified** (md5 `02902bfd…` before and after). Measurements come from an instrumented copy, `experiments/v2_exp.c`. Every regression test and the nine exact-opening benchmarks are unchanged.
+**Update (round 5, 2026-12-14):** #1 (suffix memo, cut 8) and #2 (aggregated corrections) are implemented in `v2.c`; measured results are in `HANDOFF.md` §3.2, §3.6 and §6. The text below is the original plan.
+
+Status at writing: research only. **`v2.c` was not modified** (md5 `02902bfd…` before and after). Measurements come from an instrumented copy, `experiments/v2_exp.c`. Every regression test and the nine exact-opening benchmarks are unchanged.
 
 Reference workload: the handoff's test action (`exactK 141287546224992 141287546159104`, keep 4 / draw 4, 98,591 orbits), single thread, Apple M4 Pro P-core (128 KB L1D, 16 MB L2, 128 B lines). Current time: **2.7 s**.
 
@@ -197,3 +199,18 @@ Items 1 + 2 + 4 together plausibly give **~1.5–1.7×** on the exhaustive solve
 - `experiments/canon8.py`: canonicalisation analysis.
 - `experiments/cat8_misses_testaction.txt`: 133,150 category-8 subproblems with exact values and state counts (B1 input).
 - `experiments/v2c_md5_at_start.txt`: `v2.c` checksum (unchanged).
+
+
+## Round 6: literature review (papers ≤ 20 years old) and what came of it (2026-12-14)
+
+Measured outcomes are in HANDOFF (3.9, 7.4, 9.9, 9.26–28).
+
+| Idea (source) | Target | Outcome |
+|---|---|---|
+| Information relaxation with penalties (Brown, Smith & Sun, Oper. Res. 2010) | tighter upper bounds: CERT screening, brackets for d ≥ 3 | **rejected**: valid but 12–23 pts loose at d = 2; cheap penalties can't remove the max-over-200-keeps luck |
+| Star1/Star2 chance-node cutoffs (Ballard 1983; Hauk, Buro & Schaeffer 2004–06; Veness & Blair 2007) | non-winner exhaustive solves (21% of CERT) | **rejected on arithmetic**: ≤ ~0.6% overall (near-ties) |
+| Fixed-budget Sequential Halving (Karnin, Koren & Somekh 2013; SHVar/SHAdaVar, Lalitha et al. 2023) | sample allocation at 5 s | **kept** (`RACE_SH`), with shortlist 16. The variance-adaptive version breaks common random numbers; not tried |
+| Unbiased MLMC for nested expectations (Blanchet & Glynn 2015; Wang & Wang 2023; Syed & Wang 2023) | unbiased values of *optimal* d ≥ 3 play | not implemented: improves value accuracy, not speed or picks. The re-score (unbiased value of the played policy) covers the practical need |
+| Hindsight optimisation / clairvoyant proxies (Bjarnason, Fern & Tadepalli 2009) | shortlist proxy | already used (see-ahead bound). Re-tested as the **d ≥ 3 top shortlist ranking P(K, m+5): kept** |
+| Yahtzee keeper-sharing DP (Glenn 2006; Pawlewicz 2011) | sharing across keeps | not applicable: afterstates never repeat across keeps (HANDOFF 7.3) |
+| Global decision diagrams (Minato; Bergman et al.) | exact counting | rejected earlier (HANDOFF 9.21); suffix memo is the useful part |

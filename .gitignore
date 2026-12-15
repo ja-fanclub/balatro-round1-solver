@@ -7,3 +7,5 @@ __pycache__/
 archive/v2_pre_refactor_bin
 experiments/v2_exp
 *.dSYM/
+# overlay build product (rebuild with overlay/build.sh)
+/overlay/BalatroOverlay.app

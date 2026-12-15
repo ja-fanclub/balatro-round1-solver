@@ -1,0 +1,238 @@
+import AppKit
+
+// BalatroOverlay
+//   BalatroOverlay [--scan-key ctrl+opt+s] [--hide-key ctrl+opt+h] [--quit-key ctrl+opt+q]
+//                  [--budget 5] [--solver-dir <repo>] [--random] [--game-dir <Balatro.love dir>] [--no-dock]
+//   BalatroOverlay parse <screenshot.png>               prints what the parser reads and the advice, as JSON
+//   BalatroOverlay preview <screenshot.png> <out.png>   same, plus the overlay drawn onto the screenshot
+
+struct Options {
+    var scanKey = "ctrl+opt+s"
+    var hideKey = "ctrl+opt+h"
+    var quitKey = "ctrl+opt+q"
+    var budget = 5.0
+    var solverDir: String?
+    var random = false
+    var gameDir = GameAssets.defaultGameDir
+    var parsePath: String?
+    var previewOut: String?
+    var dock = true
+
+    init(_ args: [String]) {
+        var i = 1
+        while i < args.count {
+            let a = args[i]
+            let next = i + 1 < args.count ? args[i + 1] : ""
+            switch a {
+            case "--scan-key": scanKey = next; i += 1
+            case "--hide-key": hideKey = next; i += 1
+            case "--quit-key": quitKey = next; i += 1
+            case "--budget": budget = Double(next) ?? budget; i += 1
+            case "--solver-dir": solverDir = NSString(string: next).expandingTildeInPath; i += 1
+            case "--random": random = true      // placeholder solver: random cards and percentage
+            case "--no-dock": dock = false      // no Dock icon (then only the hotkeys control the app)
+            case "--game-dir": gameDir = NSString(string: next).expandingTildeInPath; i += 1
+            case "parse": parsePath = next; i += 1
+            case "preview":   // preview <screenshot.png> <out.png>: draws the overlay onto the screenshot
+                parsePath = next; previewOut = i + 2 < args.count ? args[i + 2] : "preview.png"; i += 2
+            default: break
+            }
+            i += 1
+        }
+    }
+}
+
+let supportDir = NSString(string: "~/Library/Application Support/BalatroOverlay").expandingTildeInPath
+
+func makeSolver(_ opts: Options) -> Solver {
+    if opts.random { return RandomSolver() }
+    let bundle = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()   // .app
+    guard let dir = opts.solverDir ?? V2Solver.findRepo(near: bundle) else {
+        print("v2 solver not found (pass --solver-dir <repo>); using random picks")
+        return RandomSolver()
+    }
+    return V2Solver(dir: dir, budget: opts.budget)
+}
+
+func describe(_ a: Advice, _ hand: [Card]) -> String {
+    let verb = a.action == .play ? "play " : a.action == .discard ? "discard " : ""
+    return verb + a.cards.map { hand[$0].code }.joined(separator: " ")
+        + (a.probability.map { String(format: " %.2f%%", $0 * 100) } ?? "") + (a.note.map { " (\($0))" } ?? "")
+}
+
+func stateJSON(_ r: ParseResult, advice: Advice? = nil) -> String {
+    struct Out: Encodable { let state: GameState; let advice: String?; let debug: [String] }
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    let out = Out(state: r.state, advice: advice.map { describe($0, r.state.hand) }, debug: r.debug)
+    return String(data: (try? enc.encode(out)) ?? Data(), encoding: .utf8) ?? "{}"
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let opts: Options
+    let overlay = OverlayWindow()
+    var parser: Parser!
+    let solver: Solver
+    var generation = 0
+    let work = DispatchQueue(label: "balatro-overlay.parse", qos: .userInitiated)
+
+    init(opts: Options) {
+        self.opts = opts
+        solver = makeSolver(opts)
+    }
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        guard let assets = GameAssets(gameDir: opts.gameDir) else {
+            fail("Balatro's files were not found in \(opts.gameDir). Pass --game-dir <path to Balatro.love>.")
+            return
+        }
+        overlay.fontName = assets.registerFont()
+        parser = Parser(assets: assets)
+
+        guard let scan = HotKeys.parse(opts.scanKey), let hide = HotKeys.parse(opts.hideKey),
+              let quit = HotKeys.parse(opts.quitKey) else {
+            fail("Couldn't understand the keys \(opts.scanKey) / \(opts.hideKey) / \(opts.quitKey).")
+            return
+        }
+        let ok = [HotKeys.register(scan) { [weak self] in self?.scan() },
+                  HotKeys.register(hide) { [weak self] in self?.hideOverlay() },
+                  HotKeys.register(quit) { NSApp.terminate(nil) }]
+        if ok.contains(false) { print("warning: a hotkey is already taken by another app") }
+        print("BalatroOverlay running. Scan: \(scan)  Hide: \(hide)  Quit: \(quit)")
+
+        // Ask for Screen Recording now rather than on the first key press.
+        Task { _ = try? await Capture.game() }
+    }
+
+    private func fail(_ msg: String) {
+        print(msg)
+        let alert = NSAlert()
+        alert.messageText = "BalatroOverlay"
+        alert.informativeText = msg
+        alert.runModal()
+        NSApp.terminate(nil)
+    }
+
+    @objc private func menuScan() { scan() }
+    @objc private func menuHide() { hideOverlay() }
+
+    // Right-click menu on the Dock icon (Quit is added by macOS).
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Scan now (\(opts.scanKey))", action: #selector(menuScan), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Hide overlay (\(opts.hideKey))", action: #selector(menuHide), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Show last capture", action: #selector(menuReveal), keyEquivalent: "").target = self
+        return menu
+    }
+    @objc private func menuReveal() {
+        NSWorkspace.shared.selectFile(supportDir + "/last.png", inFileViewerRootedAtPath: supportDir)
+    }
+
+    /// The main display in global top-left points (the same convention as screenshots).
+    static func mainDisplayFrame() -> CGRect {
+        let f = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let primaryH = NSScreen.screens.first?.frame.height ?? f.height
+        return CGRect(x: f.minX, y: primaryH - f.maxY, width: f.width, height: f.height)
+    }
+
+    func hideOverlay() {
+        generation += 1   // drop any scan still in flight
+        solver.cancel()
+        overlay.hide()
+    }
+
+    func applicationWillTerminate(_ note: Notification) { solver.cancel() }
+
+    func scan() {
+        generation += 1
+        solver.cancel()
+        let gen = generation
+        if overlay.hasPlacement { overlay.showThinking() }
+        Task { @MainActor in
+            let shot: Shot
+            do { shot = try await Capture.game() } catch {
+                guard gen == self.generation else { return }
+                print("capture failed: \(error)")
+                self.overlay.showMessage("No screen access: see BalatroOverlay in Screen Recording settings",
+                                         placement: self.overlay.hasPlacement ? nil : Placement.guess(frame: Self.mainDisplayFrame()))
+                return
+            }
+            guard gen == self.generation else { return }
+            if !self.overlay.hasPlacement { self.overlay.showThinking(Placement.guess(for: shot)) }
+            let parser = self.parser!, solver = self.solver
+            self.work.async {
+                let img = RGBAImage(cgImage: shot.image)
+                let t0 = Date()
+                let res = parser.parse(img)
+                let tParse = Date().timeIntervalSince(t0)
+                let advice = res.state.hand.isEmpty ? nil : solver.advise(res.state)
+                let dt = Date().timeIntervalSince(t0)
+                Task { @MainActor in
+                    guard gen == self.generation else { return }
+                    let place = res.consumableAnchor.map { Placement(pixelRect: $0, shot: shot) }
+                    if let a = advice {
+                        self.overlay.showRuns(OverlayWindow.runs(for: a, hand: res.state.hand), placement: place)
+                    } else {
+                        self.overlay.showMessage("Couldn't read the hand", placement: place)
+                    }
+                    let s = res.state
+                    print(String(format: "[read %.2fs, total %.2fs] deck=%@ discards=%@ hand=%@ remaining=%@ -> %@",
+                                 tParse, dt, s.deck ?? "?", s.discards.map(String.init) ?? "?",
+                                 s.hand.map(\.code).joined(separator: " "),
+                                 s.remainingSource.map { "\(s.remaining?.values.reduce(0, +) ?? 0) (\($0))" } ?? "?",
+                                 advice.map { describe($0, s.hand) } ?? "-"))
+                    for w in s.warnings { print("  warning: \(w)") }
+                }
+                // Keep the last capture and what was read from it, for checking misreads.
+                try? FileManager.default.createDirectory(atPath: supportDir, withIntermediateDirectories: true)
+                img.writePNG(supportDir + "/last.png")
+                try? stateJSON(res, advice: advice).write(toFile: supportDir + "/last.json", atomically: true, encoding: .utf8)
+            }
+        }
+    }
+}
+
+setvbuf(stdout, nil, _IOLBF, 0)
+let opts = Options(CommandLine.arguments)
+
+if let path = opts.parsePath {
+    guard let assets = GameAssets(gameDir: opts.gameDir) else {
+        print("Balatro's files were not found in \(opts.gameDir); pass --game-dir"); exit(1)
+    }
+    guard let img = RGBAImage.load(path: path) else { print("can't read \(path)"); exit(1) }
+    let parser = Parser(assets: assets)
+    let t0 = Date()
+    let res = parser.parse(img)
+    let tParse = Date().timeIntervalSince(t0)
+    let advice = res.state.hand.isEmpty ? nil : makeSolver(opts).advise(res.state)
+    print(stateJSON(res, advice: advice))
+    if let a = res.consumableAnchor { print("consumable counter at \(a)") }
+    if let out = opts.previewOut, let anchor = res.consumableAnchor, let advice {
+        let w = OverlayWindow()
+        w.fontName = assets.registerFont()
+        let layout = OverlayLayout(runs: OverlayWindow.runs(for: advice, hand: res.state.hand),
+                                   sizingText: nil, anchor: anchor, font: w.font)
+        let rep = NSBitmapImageRep(cgImage: img.cgImage())
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        let t = NSAffineTransform()   // bitmap is y-up: place the panel's bottom-left corner
+        t.translateX(by: layout.frame.minX, yBy: CGFloat(img.height) - layout.frame.maxY)
+        t.concat()
+        layout.draw()
+        NSGraphicsContext.restoreGraphicsState()
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+        print("preview written to \(out)")
+    }
+    print(String(format: "read in %.2fs, total %.2fs", tParse, Date().timeIntervalSince(t0)))
+    exit(0)
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(opts.dock ? .regular : .accessory)
+    let delegate = AppDelegate(opts: opts)
+    app.delegate = delegate
+    app.run()
+}

@@ -1,0 +1,105 @@
+# BalatroOverlay
+
+A Dock app for macOS 14+. Press a hotkey while playing: it screenshots the game, reads the
+state, shows "Thinking…" in a small click-through panel under the consumables counter ("0/2"),
+runs the round-1 solver (`v2`) on it, then shows its advice and the chance of clearing the Small Blind:
+
+- `PLAY  10S 9S 8S 7S 6S   100%`: the hand already holds a winner.
+- `DISCARD  5C 4C 2H   41.3%`: discard these (in hand order), then keep following the advice.
+
+"Thinking…" lasts as long as the work does: about 1 s to read the screenshot, then the solve
+(instant with 1 discard left, about `--budget` seconds, default 5, with 2–4).
+
+| Key | Action |
+|---|---|
+| `ctrl+opt+S` | Screenshot, read the game, show a new pick (press again for a fresh read) |
+| `ctrl+opt+H` | Hide the overlay (and stop a solve in progress) |
+| `ctrl+opt+Q` | Quit the app |
+
+Right-click the Dock icon for Scan, Hide, "Show last capture" and Quit.
+
+## Build and run
+
+```bash
+overlay/build.sh
+open overlay/BalatroOverlay.app
+```
+
+On first launch macOS asks for **Screen Recording** permission (System Settings → Privacy & Security →
+Screen & System Audio Recording). Allow it, then quit and reopen the app. Rebuilding changes the ad-hoc
+signature, so macOS may ask again after a rebuild.
+
+Options (run the binary directly to pass them):
+
+```bash
+overlay/BalatroOverlay.app/Contents/MacOS/BalatroOverlay --scan-key ctrl+opt+s --hide-key ctrl+opt+h --quit-key ctrl+opt+q
+```
+
+Keys are written like `cmd+shift+f8`, `ctrl+opt+space`, `f9`. Other options:
+
+| Option | Meaning |
+|---|---|
+| `--budget <s>` | Seconds per solve with 2–4 discards left (default 5). |
+| `--solver-dir <repo>` | Where `v2` and `cache/*.prob` are (default: the repository the app was built in). |
+| `--random` | Placeholder mode: 5 random hand cards and a random percentage, no solver. |
+| `--game-dir <dir>` | `Balatro.love`, if the game isn't in the default Steam folder. |
+| `--no-dock` | No Dock icon; only the hotkeys control the app. |
+
+## How the solver is called
+
+| Situation | What runs |
+|---|---|
+| The hand holds a winning set (an edge of the deck's `.prob`) | Nothing: play it, 100%. |
+| 0 discards left, no winner | Nothing: "No winning hand", 0%. |
+| 1 discard left | `v2 race 1 0`: exact V1 (milliseconds). |
+| 2–4 discards left | `v2 race d …` with the ~5 s settings of `HANDOFF.md` section 4 (`COND=1 RACE_BUDGET RESCORE=-1 RESCORE_IN=8 RACE_SH=1`, all cores). The percentage is the re-scored, unbiased estimate (see `HANDOFF.md` 7.4 for accuracy). More than 4 discards are solved as 4. |
+
+The draw pile goes in as `R` (`RACE_R=1`, so mid-round states work), taken from the View Deck table, or
+inferred at the start of a round. Decks map to `cache/Standard.prob` (also Painted, with its 10-card hand),
+`Abandoned`, `Plasma` and `Checkered` (second copies in the club/diamond slots). Erratic isn't supported.
+
+## What it reads
+
+Everything comes from the screenshot; the game's own sprites and font are loaded from the Steam
+install at runtime (nothing is bundled).
+
+| Item | How |
+|---|---|
+| Deck | The draw pile is compared with every deck back in `Enhancers.png`. |
+| Hand | Each card's grey left border is found as a long tilted line; the card's top-left corner is straightened and matched against all 52 card sprites (normal and high-contrast). Left to right. |
+| Hand size | The `8/8` label under the hand (Vision OCR). |
+| Discards, hands | The numbers under "Discards" and "Hands" (Vision OCR). |
+| Remaining cards | **Hover the deck when you press the key**: the View Deck table is read cell by cell. Without it, if nothing has been drawn beyond the opening hand (`44/52` + hand = 52), the pile is the full deck minus the hand; otherwise it is reported as unknown. |
+| Overlay position | The `0/2` consumables counter (Vision OCR); the font is the game's `m6x11plus.ttf`, sized to match. |
+
+The last screenshot and what was read from it (with warnings and debug lines) are saved to
+`~/Library/Application Support/BalatroOverlay/last.png` and `last.json`. If a card is misread, those two
+files show why.
+
+## Testing without the game
+
+```bash
+BalatroOverlay parse shot.png              # JSON of what was read
+BalatroOverlay preview shot.png out.png    # same, plus the overlay drawn onto the screenshot
+```
+
+## Code
+
+| File | What |
+|---|---|
+| `Sources/main.swift` | App delegate, hotkey → capture → parse → solve → overlay; CLI modes. |
+| `Sources/Capture.swift` | ScreenCaptureKit: the Balatro window if visible, else the display under the mouse. The overlay is never captured. |
+| `Sources/HotKeys.swift` | Global hotkeys (Carbon `RegisterEventHotKey`, no Accessibility permission needed). |
+| `Sources/Overlay.swift` | The click-through panel (screen-saver level, joins all Spaces including full-screen ones). |
+| `Sources/Parser.swift` | Screenshot → `GameState`. |
+| `Sources/Assets.swift` | Loads sprites and the font from the game install. |
+| `Sources/Model.swift` | `Card`, `GameState` (also the JSON format). |
+| `Sources/Solver.swift` | `V2Solver` (screen state → masks → `v2`), `RandomSolver` (placeholder). |
+
+## Limits
+
+- Tested on one full-screen screenshot (2000×1290, plus copies rescaled to 3024×1964 and 1512×982).
+  Windowed mode, other aspect ratios and enhanced/edition cards (stone, foil, …) are untested.
+- A card being dragged or hovered (enlarged) can be misread; keep the mouse on the deck.
+- Parsing takes about 1.2 s on an M4 Pro (most of it OCR and corner matching).
+- The solver models only the round-1 Small Blind (target 300, no jokers, base hand levels).
