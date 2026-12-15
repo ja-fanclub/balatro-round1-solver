@@ -5,7 +5,9 @@ state, shows "Thinking…" in a small click-through panel under the consumables 
 runs the round-1 solver (`v2`) on it, then shows its advice and the chance of clearing the Small Blind:
 
 - `PLAY  10S 9S 8S 7S 6S   100%`: the hand already holds a winner.
-- `DISCARD  5C 4C 2H   41.3%`: discard these (in hand order), then keep following the advice.
+- `DISCARD  5C 4C 2H   41.3% ±0.2`: discard these (in hand order), then keep following the advice.
+  The ± is the standard error of the solver's estimate (2–4 discards left); with 1 discard left the
+  percentage is exact and has no ±.
 
 "Thinking…" lasts as long as the work does: about 1 s to read the screenshot, then the solve
 (instant with 1 discard left, about `--budget` seconds, default 5, with 2–4).

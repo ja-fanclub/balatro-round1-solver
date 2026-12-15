@@ -25,13 +25,14 @@ Some exact results for the Standard deck with 2 discards:
 
 ## The overlay
 
-![The overlay under the consumables counter: "DISCARD 8D 5S 5C 4C 2H 83.2%"](docs/overlay.png)
+![The overlay under the consumables counter: "DISCARD 8D 5S 5C 4C 2H 83.1% ±0.2"](docs/overlay.png)
 
 Press **ctrl+opt+S** while playing. The app screenshots the game, reads the deck, your hand, the
 discards left and the cards still in the draw pile, runs the solver, and shows the advice in a small
 click-through panel in the game's own font:
 
-- `DISCARD  8D 5S 5C 4C 2H   83.2%`: discard these, draw, and scan again.
+- `DISCARD  8D 5S 5C 4C 2H   83.1% ±0.2`: discard these, draw, and scan again. The ± is the
+  standard error of the estimate; with 1 discard left the answer is exact and has none.
 - `PLAY  AS KS QS JS 10S   100%`: you already hold a winner.
 
 **ctrl+opt+H** hides the panel and **ctrl+opt+Q** quits. Hover the deck while scanning mid-round so the

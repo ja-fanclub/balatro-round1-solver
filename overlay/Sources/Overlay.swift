@@ -90,6 +90,9 @@ final class OverlayWindow: NSPanel {
         if let p = a.probability {
             let pct = p >= 0.9995 || p == 0 ? String(format: "%.0f%%", p * 100) : String(format: "%.1f%%", p * 100)
             runs.append(("   " + pct, .white))
+            if let se = a.stdError {
+                runs.append((String(format: " ±%.1f", se * 100), NSColor(calibratedWhite: 0.75, alpha: 1)))
+            }
         }
         return runs
     }

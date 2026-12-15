@@ -57,8 +57,11 @@ func makeSolver(_ opts: Options) -> Solver {
 
 func describe(_ a: Advice, _ hand: [Card]) -> String {
     let verb = a.action == .play ? "play " : a.action == .discard ? "discard " : ""
-    return verb + a.cards.map { hand[$0].code }.joined(separator: " ")
-        + (a.probability.map { String(format: " %.2f%%", $0 * 100) } ?? "") + (a.note.map { " (\($0))" } ?? "")
+    var out = verb + a.cards.map { hand[$0].code }.joined(separator: " ")
+    if let p = a.probability { out += String(format: " %.2f%%", p * 100) }
+    if let se = a.stdError { out += String(format: " ±%.2f", se * 100) }
+    if let n = a.note { out += " (\(n))" }
+    return out
 }
 
 func stateJSON(_ r: ParseResult, advice: Advice? = nil) -> String {

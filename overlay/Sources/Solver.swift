@@ -6,6 +6,7 @@ struct Advice {
     var action: Action
     var cards: [Int] = []          // indices into `state.hand`, in hand order
     var probability: Double?       // P(clearing the blind) under this advice
+    var stdError: Double?          // standard error of `probability` when it is a sampled estimate
     var note: String?              // shown instead of cards when nothing can be advised
 }
 
@@ -114,7 +115,7 @@ final class V2Solver: Solver, @unchecked Sendable {
             return Advice(action: .none, note: "Solver failed")
         }
         return Advice(action: .discard, cards: handBits.indices.filter { handBits[$0] & out.keep == 0 },
-                      probability: out.value)
+                      probability: out.value, stdError: d >= 2 ? out.se : nil)   // d = 1 is exact
     }
 
     private func slot(_ p: Prob, _ c: Card, taken: UInt64, checkered: Bool) -> UInt64? {
@@ -127,7 +128,7 @@ final class V2Solver: Solver, @unchecked Sendable {
     }
 
     /// `v2 race` with the recommended ~budget-seconds settings (HANDOFF.md section 4); d = 1 is exact.
-    private func runRace(name: String, d: Int, H: UInt64, R: UInt64) -> (value: Double, keep: UInt64)? {
+    private func runRace(name: String, d: Int, H: UInt64, R: UInt64) -> (value: Double, keep: UInt64, se: Double?)? {
         let levels: [Int: [String]] = [
             1: [],
             2: ["16", "16", "4096", "0", "2"],
@@ -160,10 +161,11 @@ final class V2Solver: Solver, @unchecked Sendable {
         let data = output.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         lock.lock(); if running === proc { running = nil }; lock.unlock()
-        // "H value K seconds samples V1calls [se ...]"
+        // "H value K seconds samples V1calls se <SE> raw <mean> nrs <n>" (se: of the re-scored value)
         let f = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isWhitespace)
         guard proc.terminationStatus == 0, f.count >= 3, let v = Double(f[1]), let k = UInt64(f[2]) else { return nil }
-        return (v, k)
+        let se = f.firstIndex(of: "se").flatMap { $0 + 1 < f.count ? Double(f[$0 + 1]) : nil }
+        return (v, k, se)
     }
 
     func cancel() {
