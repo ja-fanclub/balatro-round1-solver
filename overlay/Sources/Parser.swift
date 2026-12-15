@@ -379,19 +379,27 @@ final class Parser: @unchecked Sendable {  // immutable after init
         // Bar of a row: the coloured run right of the totals, ending where the dark grey panel returns.
         // `maxGap` bridges the dark text shadows inside a bar but not the panel margin after it.
         func bar(y: Int, from x0: Int, maxSkip: Int, maxGap: Int) -> (start: Int, end: Int)? {
-            func inBar(_ x: Int) -> Bool {
+            // Bars are coloured; the pills, panel and borders around them are near-grey (saturation
+            // <= ~24). The dark clubs bar is the least saturated (~34 measured), hence 28.
+            func coloured(_ x: Int) -> Bool {
                 let p = img.px(x, y)
-                return Pixel.isWhite(p) || max(p.r, p.g, p.b) - min(p.r, p.g, p.b) >= 35
+                return max(p.r, p.g, p.b) - min(p.r, p.g, p.b) >= 28
             }
             guard y >= 0, y < img.height else { return nil }
             var x = max(0, x0)
-            while x + 3 < img.width && !(inBar(x) && inBar(x + 1) && inBar(x + 2)) {
+            while x + 3 < img.width && !(coloured(x) && coloured(x + 1) && coloured(x + 2)) {
                 x += 1
                 if x - x0 > maxSkip { return nil }
             }
             // A real bar has the grey pill/panel before it and the panel after it.
             guard x > x0 + 1 else { return nil }
             let start = x
+            // Along the bar: its own colour (dim "0" digits are close to it) or a white digit.
+            let c = img.px(min(start + 3, img.width - 1), y)
+            func inBar(_ x: Int) -> Bool {
+                let p = img.px(x, y)
+                return Pixel.isWhite(p) || abs(p.r - c.r) + abs(p.g - c.g) + abs(p.b - c.b) < 70
+            }
             var end = start, miss = 0
             while x < img.width && miss <= maxGap {
                 if inBar(x) { end = x; miss = 0 } else { miss += 1 }
