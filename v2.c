@@ -803,6 +803,28 @@ static int RACE_TOPN = 1, RACE_NTOP = 0;          // env RACE_TOPN=n (<= 8, need
 static u64 RACE_TK[8]; static double RACE_TV[8], RACE_TSE[8];   // ... their keeps, values and standard errors, best first   // RESCORE=-1: re-score with the budget left after racing (RACE_FRAC of it)
 static int LAZYPROXY = 1;                         // env LAZYPROXY=0: compute p0 for every keep
 static int RACEPROXY_DP = 0;                      // env RACEPROXY_DP=1: old generic P_dp proxy
+// Control variates (env RACE_CV=1): each sample of action K on draw X also returns c = P(K u X, CV_M), the chance that the
+// whole post-draw hand plus CV_M more cards wins. Its exact mean is P(K, m + CV_M) (one P_see per action), so the value
+// v - beta (c - mean) keeps the expectation and loses most of the variance (both are driven by the draw X).
+static int RACE_CV = 0, CV_M = 0, CV_TOPD = 0; static double LAST_C = 0;   // RACE_CV=1: top level only, 2: every level
+// CV_M <= 2: exact count by one scan of EL (it holds every edge inside K u R): a card completes an edge alone (S1), or
+// a pair completes one with both cards outside S1 (recorded once, at its lower card). Same value as P_see, ~50x cheaper.
+static double cv_count(u64 Hh, u64 Rr, int mm){
+    u64 S1 = 0, pr[64] = {0};
+    for (int i = 0; i < NEL; i++){ u64 o = EL[i] & ~Hh; if (o & ~Rr) continue; int k = pc(o);
+        if (k == 0) return 1.0; if (k == 1) S1 |= o; else if (k == 2 && mm == 2) pr[__builtin_ctzll(o)] |= o & (o - 1); }
+    int N = pc(Rr), n1 = pc(S1); if (mm == 1) return (double)n1 / N;
+    double cnt = binom(N, 2) - binom(N - n1, 2);
+    for (u64 t = Rr & ~S1; t; t &= t - 1){ int a = __builtin_ctzll(t); cnt += pc(pr[a] & ~S1); }
+    return cnt / binom(N, 2);
+}
+static int cv_m(int d){ return CV_M > 0 ? CV_M : d == 2 ? 2 : 3; }   // env RACE_CVM; default 2 for V1 leaves, 3 above (measured best)
+static double cv_control(u64 K, u64 X, u64 R, int d){
+    int mm = cv_m(d); if (mm <= 2) return cv_count(K | X, R & ~X, mm);
+    u64 sR = Rm; int sN = Ncur; Rm = R & ~X; Ncur = pc(Rm); double c = P_see(K | X, mm); Rm = sR; Ncur = sN;
+    if (getenv("CVCHECK")) for (int q = 1; q <= 2; q++){ double a = cv_count(K | X, R & ~X, q); Rm = R & ~X; Ncur = pc(Rm); double b = P_see(K | X, q); Rm = sR; Ncur = sN;
+        if (fabs(a - b) > 1e-12){ fprintf(stderr, "CVCHECK mismatch q %d count %.12f see %.12f\n", q, a, b); exit(5); } }
+    return c; }
 static double sample_value(u64 K, u64 R, int m, int d, u64 seed, int s);
 // Top-level samples in parallel: item i = (action ia[i], sample is_[i]); worker w takes i = w mod nw. Every sample has its
 // own seeded stream, so the values (and the race) do not depend on THREADS.
@@ -823,10 +845,61 @@ static void leaf_off(void){
     if (!LC_on) return;
     enum_ctx_clear(); DFS_MAX_M = LC_sv; EL = LC_saveEL; NEL = LC_saveNEL; free(LC_sub); LC_on = 0;
 }
+static double *RP_CV = NULL;                       // race_parallel: if set, controls go here (same layout as val)
+// Persistent worker pool (env RACE_POOL, default 1): the top level forks its workers once per solve instead of once per
+// batch, so each worker keeps its memo tables (catP, suffix memo, DP tables) warm across batches. A batch is a job list
+// in shared memory; one byte down each worker's command pipe starts it, one byte back says the worker found the list
+// empty. Jobs carry (K, m, seed, s), so the samples (and every result) are the same as with race_parallel's forks.
+typedef struct { u64 K, seed; int m, s; } PJob;
+static int RACE_BATCH = 2;                        // env RACE_BATCH=k: Sequential Halving batches of ~k items per worker
+static int RACE_POOL = 1, POOL_N = 0, POOL_CAP = 1 << 18, pool_cmd[64], pool_res[64]; static pid_t pool_pid[64];
+static PJob *pool_job; static double *pool_out; static long long *pool_ctl;   // ctl: [0] next, [1] n, [2] chunk, [8+w] V1 count of worker w
+static void pool_start(u64 R, int d){
+    if (POOL_N || NWORK <= 1 || !RACE_POOL) return;
+    pool_job = mmap(NULL, POOL_CAP * sizeof(PJob), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    pool_out = mmap(NULL, 2 * POOL_CAP * sizeof(double), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    pool_ctl = mmap(NULL, 128 * sizeof(long long), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    fflush(stdout); fflush(stderr);
+    for (int w = 0; w < NWORK; w++){ int c[2], r[2]; if (pipe(c) || pipe(r)){ perror("pipe"); exit(4); }
+        pid_t p = fork(); if (p < 0){ perror("fork"); exit(4); }
+        if (p == 0){ close(c[1]); close(r[0]); for (int v = 0; v < w; v++){ close(pool_cmd[v]); close(pool_res[v]); }
+            u64 cur = 0; int on = 0; char b;
+            while (read(c[0], &b, 1) == 1 && b == 'g'){
+                long long v0 = race_v1, n = pool_ctl[1], ch = pool_ctl[2];
+                while (1){ long long i0 = __atomic_fetch_add(&pool_ctl[0], ch, __ATOMIC_RELAXED); if (i0 >= n) break;
+                    for (long long i = i0; i < i0 + ch && i < n; i++){ PJob *j = &pool_job[i];
+                        if (d == 2 && (!on || j->K != cur)){ leaf_off(); cur = j->K; on = 1; leaf_on(cur, R); }
+                        pool_out[i] = sample_value(j->K, R, j->m, d, j->seed, j->s); pool_out[POOL_CAP + i] = LAST_C; } }
+                pool_ctl[8 + w] += race_v1 - v0;
+                if (write(r[1], "d", 1) != 1) _exit(1); }
+            _exit(0); }
+        close(c[0]); close(r[1]); pool_cmd[w] = c[1]; pool_res[w] = r[0]; pool_pid[w] = p; }
+    POOL_N = NWORK;
+}
+static void pool_stop(void){
+    if (!POOL_N) return;
+    for (int w = 0; w < POOL_N; w++){ if (write(pool_cmd[w], "q", 1) != 1){} close(pool_cmd[w]); }
+    for (int w = 0; w < POOL_N; w++){ int st; waitpid(pool_pid[w], &st, 0); close(pool_res[w]); race_v1 += pool_ctl[8 + w];
+        if (!WIFEXITED(st) || WEXITSTATUS(st)){ fprintf(stderr, "pool worker failed\n"); exit(4); } }
+    munmap(pool_job, POOL_CAP * sizeof(PJob)); munmap(pool_out, 2 * POOL_CAP * sizeof(double)); munmap(pool_ctl, 128 * sizeof(long long));
+    POOL_N = 0;
+}
+static void pool_run(Cand *cs, int *ia, int *is_, int n, u64 seed, double *val, int stride){
+    for (int o = 0; o < n; o += POOL_CAP){ int k = n - o < POOL_CAP ? n - o : POOL_CAP;
+        for (int i = 0; i < k; i++){ PJob *j = &pool_job[i]; j->K = cs[ia[o + i]].K; j->m = cs[ia[o + i]].m; j->seed = seed; j->s = is_[o + i]; }
+        long long ch = k / (POOL_N * 8); if (ch < 1) ch = 1;
+        pool_ctl[0] = 0; pool_ctl[1] = k; pool_ctl[2] = ch; __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (int w = 0; w < POOL_N; w++) if (write(pool_cmd[w], "g", 1) != 1){ perror("pool"); exit(4); }
+        for (int w = 0; w < POOL_N; w++){ char b; if (read(pool_res[w], &b, 1) != 1){ fprintf(stderr, "pool worker died\n"); exit(4); } }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (int i = 0; i < k; i++) val[ia[o + i] * stride + is_[o + i]] = pool_out[i];
+        if (RP_CV) for (int i = 0; i < k; i++) RP_CV[ia[o + i] * stride + is_[o + i]] = pool_out[POOL_CAP + i]; }
+}
 static void race_parallel(Cand *cs, int *ia, int *is_, int n, u64 R, int d, u64 seed, double *val, int stride){
     if (!n) return;
-    double *sh = mmap(NULL, (n + 66) * sizeof(double), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
-    long long *cnt = (long long*)(sh + n); long long *next = cnt + 65; *next = 0;
+    if (POOL_N){ pool_run(cs, ia, is_, n, seed, val, stride); return; }
+    double *sh = mmap(NULL, (2 * n + 66) * sizeof(double), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    long long *cnt = (long long*)(sh + 2 * n); long long *next = cnt + 65; *next = 0;
     int nw = NWORK < n ? NWORK : n; pid_t pids[64]; fflush(stdout); fflush(stderr);
     for (int w = 0; w < nw; w++){ pid_t p = fork(); if (p < 0){ perror("fork"); exit(4); }
         if (p == 0){ long long v0 = race_v1;
@@ -835,18 +908,20 @@ static void race_parallel(Cand *cs, int *ia, int *is_, int n, u64 R, int d, u64 
                 int ch = n / (nw * 8); if (ch < 1) ch = 1;
                 while (1){ long long i0 = __atomic_fetch_add(next, ch, __ATOMIC_RELAXED); if (i0 >= n) break;
                     for (long long i = i0; i < i0 + ch && i < n; i++){ if (d == 2 && ia[i] != cur){ leaf_off(); cur = ia[i]; leaf_on(cs[cur].K, R); }
-                        sh[i] = sample_value(cs[ia[i]].K, R, cs[ia[i]].m, d, seed, is_[i]); } }
+                        sh[i] = sample_value(cs[ia[i]].K, R, cs[ia[i]].m, d, seed, is_[i]); sh[n + i] = LAST_C; } }
             } else
             for (int i = w; i < n; i += nw){ if (d == 2 && ia[i] != cur){ leaf_off(); cur = ia[i]; leaf_on(cs[cur].K, R); }
-                sh[i] = sample_value(cs[ia[i]].K, R, cs[ia[i]].m, d, seed, is_[i]); }
+                sh[i] = sample_value(cs[ia[i]].K, R, cs[ia[i]].m, d, seed, is_[i]); sh[n + i] = LAST_C; }
             leaf_off();
             cnt[w] = race_v1 - v0; _exit(0); }
         pids[w] = p; }
     for (int w = 0; w < nw; w++){ int st; waitpid(pids[w], &st, 0); if (!WIFEXITED(st) || WEXITSTATUS(st)){ fprintf(stderr, "race worker failed\n"); exit(4); } race_v1 += cnt[w]; }
     for (int i = 0; i < n; i++) val[ia[i] * stride + is_[i]] = sh[i];
-    munmap(sh, (n + 66) * sizeof(double));
+    if (RP_CV) for (int i = 0; i < n; i++) RP_CV[ia[i] * stride + is_[i]] = sh[n + i];
+    munmap(sh, (2 * n + 66) * sizeof(double));
 }
 
+static u64 LAST_X;
 static double sample_value(u64 K, u64 R, int m, int d, u64 seed, int s){
     int cards[64], n = 0; for (int c = 0; c < 64; c++) if (R >> c & 1) cards[n++] = c;
     u64 st = mix(seed + 0x1000 * (u64)s); u64 X;
@@ -857,11 +932,55 @@ static double sample_value(u64 K, u64 R, int m, int d, u64 seed, int s){
         int w = 0; u64 HX = K | X; for (int i = 0; i < NE; i++) if ((E[i] & ~HX) == 0){ w = 1; break; }
         if (!w) break;
     }
-    if (d - 1 == 1){ int save = TOPK; TOPK = RC[1].v1topk; race_v1++; double v = V1(K | X, R & ~X, NULL); TOPK = save; return v; }
-    return race(K | X, R & ~X, d - 1, mix(st), NULL, NULL);
+    LAST_X = X;
+    if (d - 1 == 1){ int save = TOPK; TOPK = RC[1].v1topk; race_v1++; double v = V1(K | X, R & ~X, NULL); TOPK = save;
+        if (RACE_CV && (RACE_CV >= 2 || d == CV_TOPD)) LAST_C = cv_control(K, X, R, d); return v; }
+    { double v = race(K | X, R & ~X, d - 1, mix(st), NULL, NULL); LAST_X = X; if (RACE_CV && (RACE_CV >= 2 || d == CV_TOPD)) LAST_C = cv_control(K, X, R, d); return v; }
 }
 
+// Control variates: take the new samples [s0, s1) of the alive actions (val = raw value, cvv = raw control), refit one
+// pooled beta (within-action centred), and rewrite val = raw - beta (control - mean) for every stored sample.
+static double CV_BFIX = -1;                        // env RACE_CVB=b: fixed beta instead of the pooled fit
+static void cv_batch(int A, const int *alive, int s0, int s1, int stride, double *val, double *vr, double *cvv, const double *mu,
+                     const Cand *cs, int *cvn, double *beta){
+    for (int a = 0; a < A; a++) if (alive[a]){ for (int s = s0; s < s1; s++){ int i = a * stride + s; vr[i] = val[i];
+            if (COND) cvv[i] = cs[a].ub + (1 - cs[a].ub) * cvv[i]; } cvn[a] = s1; }
+    double sxy = 0, sxx = 0; long long ntot = 0;
+    for (int a = 0; a < A; a++){ int n = cvn[a]; if (n < 2) continue; double mv = 0, mc = 0; ntot += n;
+        for (int s = 0; s < n; s++){ mv += vr[a * stride + s]; mc += cvv[a * stride + s]; } mv /= n; mc /= n;
+        for (int s = 0; s < n; s++){ double x = cvv[a * stride + s] - mc; sxy += x * (vr[a * stride + s] - mv); sxx += x * x; } }
+    *beta = CV_BFIX >= 0 ? CV_BFIX : sxx > 1e-12 * ntot ? sxy / sxx : 0;   // a (near-)constant control leaves rounding noise in sxx: no fit
+    for (int a = 0; a < A; a++) for (int s = 0; s < cvn[a]; s++){ int i = a * stride + s; val[i] = vr[i] - *beta * (cvv[i] - mu[a]); }
+}
+
+// Adaptive stop for the top level (env RACE_ADAPT=1, with RACE_SH and RACE_BUDGET): after every batch, compare each
+// alive action with the leader on the paired (common-draw) differences. A rival whose mean difference + z SE < 0 is
+// clearly worse (dropped while more than `keepn` remain). Stop once every rival is clearly worse or provably within eps
+// of the leader (mean difference + z SE < eps): the budget is then only a cap. Re-scoring gets the same share of the
+// time actually used as it gets of the budget.
+// RACE_ADAPT=2: stop instead once the expected opportunity cost of taking the leader, summed over the rivals (normal
+// posterior of each paired difference, flat prior: EOC = se (phi(z) - z (1 - Phi(z))), z = gap / se), is below ADAPT_EOC.
+static int RACE_ADAPT = 0, ADAPT_MIN = 16; static double ADAPT_Z = 2.5, ADAPT_EPS = 0.001, ADAPT_EOC = 0.0003;
+static int adapt_check(int A, int *alive, int *na, int keepn, const double *val, int stride, int done){
+    if (done < ADAPT_MIN || *na < 2) return *na < 2;
+    int lead = -1; double bm = -1e9;
+    for (int a = 0; a < A; a++) if (alive[a]){ double t = 0; for (int s = 0; s < done; s++) t += val[a * stride + s]; t /= done; if (t > bm){ bm = t; lead = a; } }
+    int open_ = 0; double eoc = 0;
+    for (int b = 0; b < A; b++) if (alive[b] && b != lead){
+        double mu = 0, sq = 0; for (int s = 0; s < done; s++){ double x = val[b * stride + s] - val[lead * stride + s]; mu += x; sq += x * x; }
+        mu /= done; double se = sqrt(fmax(sq / done - mu * mu, 1e-12) / (done - 1)), ub = mu + ADAPT_Z * se, z = -mu / se;
+        eoc += se * (exp(-0.5 * z * z) / sqrt(2 * M_PI) - z * 0.5 * erfc(z / sqrt(2)));
+        if (ub < 0){ if (*na > keepn){ alive[b] = 0; (*na)--; } }
+        else if (ub >= ADAPT_EPS) open_ = 1; }
+    return RACE_ADAPT == 2 ? eoc < ADAPT_EOC : !open_;
+}
+
+static double race_body(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused);
 static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
+    if (!bestK || d < 2 || NWORK <= 1 || !RACE_POOL || POOL_N) return race_body(H, R, d, seed, bestK, nused);
+    CV_TOPD = d; pool_start(R, d); double v = race_body(H, R, d, seed, bestK, nused); pool_stop(); return v;   // workers need CV_TOPD
+}
+static double race_body(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
     if (d == 1){ int save = TOPK; TOPK = RC[1].v1topk; double v = V1(H, R, bestK); TOPK = save; return v; }
     for (int i = 0; i < NE; i++) if ((E[i] & ~H) == 0) return 1.0;
     double t_race0 = now();                                       // the budget counts the shortlist too
@@ -924,9 +1043,15 @@ static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
     if (A == 1){ if (bestK) *bestK = cs[0].K; double t = 0; if (d == 2) leaf_on(cs[0].K, R); for (int s = 0; s < c.n0; s++) t += sample_value(cs[0].K, R, cs[0].m, d, seed, s); leaf_off();
         t /= c.n0; return COND ? cs[0].ub + (1 - cs[0].ub) * t : t; }
     double *val = calloc((size_t)A * c.nmax, sizeof(double)); int alive[1024], na = A, done = 0, nn = c.n0;
+    double *vr = NULL, *cvv = NULL, cvmu[1024], cvb = 0; int cvn[1024];          // control variates (RACE_CV)
+    const int cvon = RACE_CV && (RACE_CV >= 2 || bestK); if (bestK) CV_TOPD = d;
+    if (cvon){ vr = calloc((size_t)A * c.nmax, sizeof(double)); cvv = calloc((size_t)A * c.nmax, sizeof(double));
+        u64 sR = Rm; int sN = Ncur; Rm = R; Ncur = pc(R);
+        for (int a = 0; a < A; a++){ cvmu[a] = P_see(cs[a].K, cs[a].m + cv_m(d)); cvn[a] = 0; }
+        Rm = sR; Ncur = sN; }
     for (int a = 0; a < A; a++) alive[a] = 1;
     int lead = 0, topn = 1, topi[8] = {0};
-    double t_start = t_race0;
+    double t_start = t_race0, t_end = RACE_BUDGET; int adapt_stop = 0;
     if (bestK && RACE_SH && RACE_BUDGET > 0){
         // Fixed-budget Sequential Halving (Karnin, Koren & Somekh 2013): ceil(log2 A) rounds with equal time; every
         // survivor gets the same sample indices (common random numbers), the better half by mean goes on.
@@ -937,19 +1062,23 @@ static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
         for (int r = 0; r < rounds && na > topn; r++){
             double t0 = now();
             if (r > 0 && last_items){                             // would one more batch overrun the racing share? stop
-                int nb_ = (2 * P) / na; if (nb_ < 1) nb_ = 1;
+                int nb_ = (RACE_BATCH * P) / na; if (nb_ < 1) nb_ = 1;
                 double est = last_dt * (double)((na * nb_ + P - 1) / P) / (double)((last_items + P - 1) / P);
                 if (now() - t_start + est > RACE_FRAC * RACE_BUDGET) break; }
             while (done < c.nmax){
-                int nb = (NWORK > 1 ? 2 * NWORK : 8) / na; if (nb < 1) nb = 1; if (done + nb > c.nmax) nb = c.nmax - done;
+                int nb = (NWORK > 1 ? RACE_BATCH * NWORK : 8) / na; if (nb < 1) nb = 1; if (done + nb > c.nmax) nb = c.nmax - done;
                 double tb = now(); int nitems = 0;
                 for (int a = 0; a < A; a++) if (alive[a]) for (int s = done; s < done + nb; s++){ ia[nitems] = a; is_[nitems] = s; nitems++; }
-                if (NWORK > 1) race_parallel(cs, ia, is_, nitems, R, d, seed, val, c.nmax);
+                if (NWORK > 1){ RP_CV = cvv; race_parallel(cs, ia, is_, nitems, R, d, seed, val, c.nmax); RP_CV = NULL; }
                 else { int cur = -1; for (int i = 0; i < nitems; i++){ if (d == 2 && ia[i] != cur){ leaf_off(); cur = ia[i]; leaf_on(cs[cur].K, R); }
-                    val[ia[i] * c.nmax + is_[i]] = sample_value(cs[ia[i]].K, R, cs[ia[i]].m, d, seed, is_[i]); } leaf_off(); }
+                    val[ia[i] * c.nmax + is_[i]] = sample_value(cs[ia[i]].K, R, cs[ia[i]].m, d, seed, is_[i]);
+                    if (cvv) cvv[ia[i] * c.nmax + is_[i]] = LAST_C; } leaf_off(); }
                 if (COND) for (int i = 0; i < nitems; i++){ double *x = &val[ia[i] * c.nmax + is_[i]]; *x = cs[ia[i]].ub + (1 - cs[ia[i]].ub) * *x; }
+                if (cvon) cv_batch(A, alive, done, done + nb, c.nmax, val, vr, cvv, cvmu, cs, cvn, &cvb);
                 done += nb; double dt = now() - tb; last_dt = dt; last_items = nitems;
+                if (RACE_ADAPT && adapt_check(A, alive, &na, topn, val, c.nmax, done)){ adapt_stop = 1; break; }
                 if (now() - t0 + dt > tr) break; }                       // at least one batch per round
+            if (adapt_stop){ t_end = (now() - t_start) / RACE_FRAC; if (t_end > RACE_BUDGET) t_end = RACE_BUDGET; break; }
             double mean[1024]; int ord[1024], no = 0;
             for (int a = 0; a < A; a++) if (alive[a]){ double t = 0; for (int q = 0; q < done; q++) t += val[a*c.nmax+q]; mean[a] = t / done; ord[no++] = a; }
             for (int i = 1; i < no; i++){ int x = ord[i], j = i; while (j > 0 && mean[ord[j-1]] < mean[x]){ ord[j] = ord[j-1]; j--; } ord[j] = x; }
@@ -972,15 +1101,16 @@ static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
         if (bestK && NWORK > 1){                                   // top level: samples in parallel (fork pool)
             static int ia[1 << 20], is_[1 << 20];
             for (int a = 0; a < A; a++) if (alive[a]) for (int s = done; s < nn; s++){ ia[nitems] = a; is_[nitems] = s; nitems++; }
-            race_parallel(cs, ia, is_, nitems, R, d, seed, val, c.nmax);
+            RP_CV = cvv; race_parallel(cs, ia, is_, nitems, R, d, seed, val, c.nmax); RP_CV = NULL;
         } else
         for (int a = 0; a < A; a++) if (alive[a]){ if (d == 2) leaf_on(cs[a].K, R);
             for (int s = done; s < nn; s++){
             double v = sample_value(cs[a].K, R, cs[a].m, d, seed, s); nitems++;
-            val[a * c.nmax + s] = v; }
+            val[a * c.nmax + s] = v; if (cvv) cvv[a * c.nmax + s] = LAST_C; }
             leaf_off(); }
         if (COND) for (int a = 0; a < A; a++) if (alive[a]) for (int s = done; s < nn; s++)
             val[a * c.nmax + s] = cs[a].ub + (1 - cs[a].ub) * val[a * c.nmax + s];   // unbiased: E = p0 + (1-p0) E[V | no win]
+        if (cvon) cv_batch(A, alive, done, nn, c.nmax, val, vr, cvv, cvmu, cs, cvn, &cvb);
         done = nn;
         double per_item = nitems ? (now() - t_round) / nitems : 0;
         double bm = -1; for (int a = 0; a < A; a++) if (alive[a]){ double t = 0; for (int s = 0; s < done; s++) t += val[a*c.nmax+s]; t /= done; if (t > bm){ bm = t; lead = a; } }
@@ -998,7 +1128,7 @@ static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
         int ns = alive[a] ? done : 0; double t = 0; for (int s = 0; s < done; s++) t += val[a*c.nmax+s];
         printf("#cand %" PRIu64 " %" PRIu64 " %d %.6f %d\n", H, cs[a].K, cs[a].m, t / done, alive[a]); (void)ns; }
     double t = 0; for (int s = 0; s < done; s++) t += val[lead*c.nmax+s];
-    free(val);
+    free(val); free(vr); free(cvv);
     if (bestK) *bestK = cs[lead].K; if (nused) *nused = done;
     int rs = bestK ? RESCORE_TOP : RESCORE_IN;
     if (bestK) RACE_RAW = t / done;
@@ -1006,51 +1136,55 @@ static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
         // Re-score the chosen action on fresh draws (independent of the selection): removes the winner's-curse bias of
         // the in-sample mean. With RESCORE_IN at the inner levels too, the value is an unbiased estimate of the value of
         // the policy actually played, hence (in expectation) a lower bound on the optimum.
-        u64 seed2 = mix(seed ^ 0x5eed5eedULL); double *rv;
+        u64 seed2 = mix(seed ^ 0x5eed5eedULL); double *rv, *rcv = NULL;
         if (rs < 0 && topn > 1){
             // Top-n mode: the re-scoring budget is shared by the n keeps, on the same fresh draws; each gets an
             // unbiased value and standard error, and they are ranked by those.
             Cand tc[8]; for (int j = 0; j < topn; j++) tc[j] = cs[topi[j]];
             int cap = 1 << 14, b = (NWORK > 1 ? NWORK : 1) * (RACE_BUDGET > 0 && d >= 4 ? 1 : 4), n = 0;
-            double *tv = malloc((size_t)topn * cap * sizeof(double));
+            double *tv = malloc((size_t)topn * cap * sizeof(double)), *tcv = cvon ? malloc((size_t)topn * cap * sizeof(double)) : NULL;
             int *ia = malloc((size_t)topn * b * sizeof(int)), *is_ = malloc((size_t)topn * b * sizeof(int));
             while (n + b <= cap){ double tb = now(); int ni = 0;
                 for (int j = 0; j < topn; j++) for (int i = 0; i < b; i++){ ia[ni] = j; is_[ni] = n + i; ni++; }
-                if (NWORK > 1) race_parallel(tc, ia, is_, ni, R, d, seed2, tv, cap);
+                if (NWORK > 1){ RP_CV = tcv; race_parallel(tc, ia, is_, ni, R, d, seed2, tv, cap); RP_CV = NULL; }
                 else for (int j = 0; j < topn; j++){ if (d == 2) leaf_on(tc[j].K, R);
-                    for (int i = 0; i < b; i++) tv[j * cap + n + i] = sample_value(tc[j].K, R, tc[j].m, d, seed2, n + i); leaf_off(); }
+                    for (int i = 0; i < b; i++){ tv[j * cap + n + i] = sample_value(tc[j].K, R, tc[j].m, d, seed2, n + i); if (tcv) tcv[j * cap + n + i] = LAST_C; } leaf_off(); }
                 n += b; double dt = now() - tb;
-                if (n >= (RACE_BUDGET > 0 ? b : 2 * b) && (RACE_BUDGET <= 0 || now() - t_start + dt > RACE_BUDGET)) break; }
+                if (n >= (RACE_BUDGET > 0 ? b : 2 * b) && (RACE_BUDGET <= 0 || now() - t_start + dt > t_end)) break; }
             double mu[8], se[8]; int ord[8];
             for (int j = 0; j < topn; j++){ double m = 0, sq = 0;
-                for (int i = 0; i < n; i++){ double v = COND ? tc[j].ub + (1 - tc[j].ub) * tv[j * cap + i] : tv[j * cap + i]; m += v; sq += v * v; }
+                for (int i = 0; i < n; i++){ double v = COND ? tc[j].ub + (1 - tc[j].ub) * tv[j * cap + i] : tv[j * cap + i];
+                    if (tcv){ double cc = COND ? tc[j].ub + (1 - tc[j].ub) * tcv[j * cap + i] : tcv[j * cap + i]; v -= cvb * (cc - cvmu[topi[j]]); }   // beta from the race: unbiased
+                    m += v; sq += v * v; }
                 m /= n; mu[j] = m; se[j] = n > 1 ? sqrt(fmax(sq / n - m * m, 0) / (n - 1)) : 0; ord[j] = j; }
             for (int i = 1; i < topn; i++){ int x = ord[i], j = i; while (j > 0 && mu[ord[j-1]] < mu[x]){ ord[j] = ord[j-1]; j--; } ord[j] = x; }
             for (int i = 0; i < topn; i++){ RACE_TK[i] = tc[ord[i]].K; RACE_TV[i] = mu[ord[i]]; RACE_TSE[i] = se[ord[i]]; }
             RACE_NTOP = topn; RACE_NRS = n; RACE_SE = se[ord[0]]; *bestK = tc[ord[0]].K;
-            free(tv); free(ia); free(is_);
+            free(tv); free(tcv); free(ia); free(is_);
             return mu[ord[0]];
         }
         if (rs < 0){                                           // top level, budget mode: batches until the budget is used
-            int cap = 1 << 16, b = (NWORK > 1 ? NWORK : 1) * (RACE_BUDGET > 0 && d >= 4 ? 1 : 4), n = 0; rv = malloc(cap * sizeof(double));
+            int cap = 1 << 16, b = (NWORK > 1 ? NWORK : 1) * (RACE_BUDGET > 0 && d >= 4 ? 1 : 4), n = 0; rv = malloc(cap * sizeof(double)); if (cvon) rcv = malloc(cap * sizeof(double));
             int *ia = calloc(cap, sizeof(int)), *is_ = malloc(cap * sizeof(int));
             while (n + b <= cap){ double tb = now();
                 for (int i = 0; i < b; i++) is_[n + i] = n + i;
-                if (NWORK > 1) race_parallel(cs + lead, ia + n, is_ + n, b, R, d, seed2, rv, 1);
-                else { if (d == 2) leaf_on(cs[lead].K, R); for (int i = 0; i < b; i++) rv[n + i] = sample_value(cs[lead].K, R, cs[lead].m, d, seed2, n + i); leaf_off(); }
+                if (NWORK > 1){ RP_CV = rcv; race_parallel(cs + lead, ia + n, is_ + n, b, R, d, seed2, rv, 1); RP_CV = NULL; }
+                else { if (d == 2) leaf_on(cs[lead].K, R); for (int i = 0; i < b; i++){ rv[n + i] = sample_value(cs[lead].K, R, cs[lead].m, d, seed2, n + i); if (rcv) rcv[n + i] = LAST_C; } leaf_off(); }
                 n += b; double dt = now() - tb;
-                if (n >= (RACE_BUDGET > 0 ? b : 2 * b) && (RACE_BUDGET <= 0 || now() - t_start + dt > RACE_BUDGET)) break; }
+                if (n >= (RACE_BUDGET > 0 ? b : 2 * b) && (RACE_BUDGET <= 0 || now() - t_start + dt > t_end)) break; }
             free(ia); free(is_); rs = n;
-        } else { rv = malloc(rs * sizeof(double));
+        } else { rv = malloc(rs * sizeof(double)); if (cvon) rcv = malloc(rs * sizeof(double));
         if (bestK && NWORK > 1){ int *ia = calloc(rs, sizeof(int)), *is_ = malloc(rs * sizeof(int));
             for (int i = 0; i < rs; i++) is_[i] = i;
-            race_parallel(cs + lead, ia, is_, rs, R, d, seed2, rv, 1); free(ia); free(is_); }
-        else { if (d == 2) leaf_on(cs[lead].K, R); for (int i = 0; i < rs; i++) rv[i] = sample_value(cs[lead].K, R, cs[lead].m, d, seed2, i); leaf_off(); } }
+            RP_CV = rcv; race_parallel(cs + lead, ia, is_, rs, R, d, seed2, rv, 1); RP_CV = NULL; free(ia); free(is_); }
+        else { if (d == 2) leaf_on(cs[lead].K, R); for (int i = 0; i < rs; i++){ rv[i] = sample_value(cs[lead].K, R, cs[lead].m, d, seed2, i); if (rcv) rcv[i] = LAST_C; } leaf_off(); } }
         if (bestK) RACE_NRS = rs;
         double mu = 0, sq = 0;
-        for (int i = 0; i < rs; i++){ double v = COND ? cs[lead].ub + (1 - cs[lead].ub) * rv[i] : rv[i]; mu += v; sq += v * v; }
+        for (int i = 0; i < rs; i++){ double v = COND ? cs[lead].ub + (1 - cs[lead].ub) * rv[i] : rv[i];
+            if (rcv){ double cc = COND ? cs[lead].ub + (1 - cs[lead].ub) * rcv[i] : rcv[i]; v -= cvb * (cc - cvmu[lead]); }   // beta from the race: unbiased
+            mu += v; sq += v * v; }
         mu /= rs; if (bestK) RACE_SE = rs > 1 ? sqrt(fmax(sq / rs - mu * mu, 0) / (rs - 1)) : 0;
-        free(rv); return mu;
+        free(rv); free(rcv); return mu;
     }
     return t / done;
 }
@@ -1383,6 +1517,16 @@ int main(int argc, char **argv){
     if (getenv("RACE_DYN")) RACE_DYN = atoi(getenv("RACE_DYN"));
     if (getenv("RACE_PROXY_TOP")) RACE_PROXY_TOP = atoi(getenv("RACE_PROXY_TOP"));
     if (getenv("RACE_SH")) RACE_SH = atoi(getenv("RACE_SH"));
+    if (getenv("RACE_CV")) RACE_CV = atoi(getenv("RACE_CV"));
+    if (getenv("RACE_POOL")) RACE_POOL = atoi(getenv("RACE_POOL"));
+    if (getenv("RACE_BATCH")) RACE_BATCH = atoi(getenv("RACE_BATCH"));
+    if (getenv("RACE_ADAPT")) RACE_ADAPT = atoi(getenv("RACE_ADAPT"));
+    if (getenv("ADAPT_Z")) ADAPT_Z = atof(getenv("ADAPT_Z"));
+    if (getenv("ADAPT_EPS")) ADAPT_EPS = atof(getenv("ADAPT_EPS"));
+    if (getenv("ADAPT_EOC")) ADAPT_EOC = atof(getenv("ADAPT_EOC"));
+    if (getenv("ADAPT_MIN")) ADAPT_MIN = atoi(getenv("ADAPT_MIN"));
+    if (getenv("RACE_CVM")) CV_M = atoi(getenv("RACE_CVM"));
+    if (getenv("RACE_CVB")) CV_BFIX = atof(getenv("RACE_CVB"));
     if (getenv("RACE_TOPN")){ RACE_TOPN = atoi(getenv("RACE_TOPN")); if (RACE_TOPN < 1) RACE_TOPN = 1; if (RACE_TOPN > 8) RACE_TOPN = 8; }
     if (getenv("RESCORE")) RESCORE_TOP = atoi(getenv("RESCORE"));
     if (getenv("RESCORE_IN")) RESCORE_IN = atoi(getenv("RESCORE_IN"));
@@ -1442,20 +1586,43 @@ int main(int argc, char **argv){
             while (nv < 32){ u64 x = strtoull(pp, &e, 10); if (e == pp) break; v[nv++] = x; pp = e; }
             if (nv < 2) continue;
             u64 H = v[0], R = ((1ULL << NT) - 1) & ~H; double t0 = now();
-            static double val[32][1 << 16]; int *ia = calloc(n, sizeof(int)), *is_ = malloc(n * sizeof(int));
+            if (getenv("RACE_R")){ if (nv < 3) continue; R = v[1]; for (int k = 1; k + 1 < nv; k++) v[k] = v[k + 1]; nv--; }   // "H R K1 K2 ..."
+            static double val[32][1 << 16], cvl[1 << 16]; int *ia = calloc(n, sizeof(int)), *is_ = malloc(n * sizeof(int));
             for (int i = 0; i < n; i++) is_[i] = i;
+            if (RACE_CV) CV_TOPD = d;                              // control variate on the keeps' samples (inner levels: RACE_CV=2)
+            pool_start(R, d);                                      // persistent workers for all keeps of this line
             for (int k = 1; k < nv; k++){ Cand c; c.K = v[k]; c.m = pc(H) - pc(v[k]); c.lvl = 0;
                 Rm = R; Ncur = pc(R);                              // sampling below changes Rm (serial path)
-                c.ub = COND ? P_see(c.K, c.m) : 0; Rm = R; Ncur = pc(R);
-                if (NWORK > 1) race_parallel(&c, ia, is_, n, R, d, seed, val[k], 1);
-                else for (int i = 0; i < n; i++) val[k][i] = sample_value(c.K, R, c.m, d, seed, i);
-                if (COND) for (int i = 0; i < n; i++) val[k][i] = c.ub + (1 - c.ub) * val[k][i]; }
+                c.ub = COND ? P_see(c.K, c.m) : 0; double cmu = RACE_CV ? P_see(c.K, c.m + cv_m(d)) : 0; Rm = R; Ncur = pc(R);
+                if (NWORK > 1){ RP_CV = cvl; race_parallel(&c, ia, is_, n, R, d, seed, val[k], 1); RP_CV = NULL; }
+                else for (int i = 0; i < n; i++){ val[k][i] = sample_value(c.K, R, c.m, d, seed, i); cvl[i] = LAST_C; }
+                if (COND) for (int i = 0; i < n; i++){ val[k][i] = c.ub + (1 - c.ub) * val[k][i]; cvl[i] = c.ub + (1 - c.ub) * cvl[i]; }
+                if (RACE_CV){ double mv = 0, mc = 0, sxy = 0, sxx = 0; for (int i = 0; i < n; i++){ mv += val[k][i]; mc += cvl[i]; } mv /= n; mc /= n;
+                    for (int i = 0; i < n; i++){ sxy += (cvl[i] - mc) * (val[k][i] - mv); sxx += (cvl[i] - mc) * (cvl[i] - mc); }
+                    double b = sxx > 1e-12 * n ? sxy / sxx : 0; for (int i = 0; i < n; i++) val[k][i] -= b * (cvl[i] - cmu); } }
+            pool_stop();
             printf("%" PRIu64, H);
             for (int k = 1; k < nv; k++){ double mu = 0, sq = 0, dm = 0, dq = 0;
                 for (int i = 0; i < n; i++){ double x = val[k][i], y = x - val[1][i]; mu += x; sq += x*x; dm += y; dq += y*y; }
                 mu /= n; dm /= n;
                 printf("  K%d %" PRIu64 " %.6f se %.6f diff %+.6f se %.6f", k, v[k], mu, sqrt(fmax(sq/n - mu*mu, 0)/(n-1)), dm, sqrt(fmax(dq/n - dm*dm, 0)/(n-1))); }
             printf("  %.1fs\n", now() - t0); fflush(stdout); free(ia); free(is_);
+        }
+    } else if (!strcmp(mode, "cvdump")){               // race args; stdin "H R K n": per sample V and controls P(K|X, m'), m' = 1..5
+        int d = atoi(argv[3]), a = 4; COND = getenv("COND") != NULL;
+        for (int q = 2; q <= d; q++){ RC[q].shortlist = atoi(argv[a++]); RC[q].n0 = atoi(argv[a++]); RC[q].nmax = atoi(argv[a++]);
+            RC[q].proxy_extra = atoi(argv[a++]); RC[q].z = atof(argv[a++]); }
+        RC[1].v1topk = atoi(argv[a++]); u64 seed = getenv("SEED") ? strtoull(getenv("SEED"), 0, 10) : 777;
+        u64 H, R, K; int n;
+        while (scanf("%" SCNu64 " %" SCNu64 " %" SCNu64 " %d", &H, &R, &K, &n) == 4){
+            int m = pc(H) - pc(K); Rm = R; Ncur = pc(R); double p0 = P_see(K, m), mu[6];
+            for (int q = 1; q <= 5; q++){ Rm = R; Ncur = pc(R); mu[q] = P_see(K, m + q); }
+            printf("H %" PRIu64 " K %" PRIu64 " p0 %.9f mu", H, K, p0); for (int q = 1; q <= 5; q++) printf(" %.9f", mu[q]); printf("\n");
+            if (d == 2) leaf_on(K, R);
+            for (int i = 0; i < n; i++){ double t0 = now(); double v = sample_value(K, R, m, d, seed, i); double t1 = now(); u64 X = LAST_X;
+                Rm = R & ~X; Ncur = pc(Rm); printf("%.9f", v);
+                for (int q = 1; q <= 5; q++) printf(" %.9f", P_see(K | X, q)); printf(" %.1f %.1f\n", 1e6 * (t1 - t0), 1e6 * (now() - t1)); }
+            leaf_off(); fflush(stdout);
         }
     } else if (!strcmp(mode, "catcheck")){             // fast category DPs vs the same categories on the full-card path
         int n = atoi(argv[3]); double md = 0;

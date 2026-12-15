@@ -10,7 +10,7 @@ runs the round-1 solver (`v2`) on it, then shows its advice and the chance of cl
   percentage is exact and has no ±.
 
 "Thinking…" lasts as long as the work does: about 1 s to read the screenshot, then the solve
-(instant with 1 discard left, about `--budget` seconds, default 5, with 2–4).
+(instant with 1 discard left; with 2–4 it stops as soon as the pick is settled, usually 0.1–1.5 s, and `--budget`, default 5 s, is only a cap).
 
 | Key | Action |
 |---|---|
@@ -75,7 +75,7 @@ Keys are written like `cmd+shift+f8`, `ctrl+opt+space`, `f9`. Other options:
 | The hand holds a winning set (an edge of the deck's `.prob`) | Nothing: play it, 100%. |
 | 0 discards left, no winner | Nothing: "No winning hand", 0%. |
 | 1 discard left | `v2 race 1 0`: exact V1 (milliseconds). |
-| 2–4 discards left | `v2 race d …` with the ~5 s settings of `HANDOFF.md` section 4 (`COND=1 RACE_BUDGET RESCORE=-1 RESCORE_IN=8 RACE_SH=1`, all cores). The percentage is the re-scored, unbiased estimate (see `HANDOFF.md` 7.4 for accuracy). More than 4 discards are solved as 4. |
+| 2–4 discards left | `v2 race d …` with the settings of `HANDOFF.md` section 13 (`COND=1 RACE_BUDGET RESCORE=-1 RESCORE_IN=4 RACE_SH=1 RACE_CV=1 RACE_ADAPT=1`, light inner level, all cores). The percentage is the re-scored, unbiased estimate (see `HANDOFF.md` 7.4 for accuracy). More than 4 discards are solved as 4. |
 
 The draw pile goes in as `R` (`RACE_R=1`, so mid-round states work), taken from the View Deck table, or
 inferred at the start of a round. Decks map to `cache/Standard.prob` (also Painted, with its 10-card hand),

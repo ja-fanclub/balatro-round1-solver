@@ -142,8 +142,8 @@ final class V2Solver: Solver, @unchecked Sendable {
         let levels: [Int: [String]] = [
             1: [],
             2: ["16", "16", "4096", "0", "2"],
-            3: ["3", "8", "16", "0", "1.5", "16", "8", "4096", "0", "2"],
-            4: ["3", "8", "16", "0", "1.5", "2", "4", "8", "0", "1.5", "16", "4", "4096", "0", "2"],
+            3: ["3", "4", "8", "0", "1.5", "16", "8", "4096", "0", "2"],                        // light inner level (HANDOFF 13)
+            4: ["3", "4", "8", "0", "1.5", "2", "4", "8", "0", "1.5", "16", "4", "4096", "0", "2"],
         ]
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: dir + "/v2")
@@ -155,8 +155,10 @@ final class V2Solver: Solver, @unchecked Sendable {
         env["THREADS"] = String(min(64, ProcessInfo.processInfo.activeProcessorCount))
         env["RACE_BUDGET"] = String(budget)
         env["RESCORE"] = "-1"
-        env["RESCORE_IN"] = "8"
+        env["RESCORE_IN"] = "4"
         env["RACE_SH"] = "1"
+        env["RACE_CV"] = "1"      // control variates (HANDOFF 13)
+        env["RACE_ADAPT"] = "1"   // stop once the pick is settled; the budget is only a cap
         env["RACE_TOPN"] = String(topN)   // best `topN` keeps, each re-scored with its own standard error
         proc.environment = env
         let input = Pipe(), output = Pipe()
