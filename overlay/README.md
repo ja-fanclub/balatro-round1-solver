@@ -62,6 +62,7 @@ Keys are written like `cmd+shift+f8`, `ctrl+opt+space`, `f9`. Other options:
 | Option | Meaning |
 |---|---|
 | `--budget <s>` | Seconds per solve with 2–4 discards left (default 5). |
+| `--options <n>` | Discards listed, best first (default 3). Each gets its own ±; the re-scoring time is shared between them, so each ± is about √n times wider than with `--options 1`. |
 | `--solver-dir <repo>` | Where `v2` and `cache/*.prob` are (default: the repository the app was built in). |
 | `--random` | Placeholder mode: 5 random hand cards and a random percentage, no solver. |
 | `--game-dir <dir>` | `Balatro.love`, if the game isn't in the default Steam folder. |

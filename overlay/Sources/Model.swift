@@ -44,7 +44,7 @@ struct Card: Hashable, Codable, CustomStringConvertible {
 }
 
 /// Everything read from one screenshot.
-struct GameState: Codable {
+struct GameState: Codable, Sendable {
     var deck: String?
     var hand: [Card] = []                 // left to right, as on screen
     var handLimit: Int?

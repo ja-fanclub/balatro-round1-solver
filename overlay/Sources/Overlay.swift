@@ -72,27 +72,35 @@ final class OverlayWindow: NSPanel {
         show(runs, sizingText: nil)
     }
 
-    /// "DISCARD  7S 5S 2H  31.4%": the action, its cards coloured by suit, and the win chance.
+    /// "DISCARD  7S 5S 2H  31.4% ±0.3": the action, its cards coloured by suit, and the win chance;
+    /// runner-up discards follow on their own lines ("or ..."), columns aligned by tab stops.
     static func runs(for a: Advice, hand: [Card]) -> [(String, NSColor)] {
         let gold = NSColor(calibratedRed: 1.0, green: 0.82, blue: 0.35, alpha: 1)
+        let grey = NSColor(calibratedWhite: 0.75, alpha: 1)
+        let tabbed = !a.others.isEmpty
         var runs: [(String, NSColor)] = []
-        switch a.action {
-        case .play: runs.append(("PLAY  ", gold))
-        case .discard: runs.append(("DISCARD  ", gold))
-        case .none: break
-        }
-        for (i, k) in a.cards.enumerated() {
-            if i > 0 { runs.append(("  ", .white)) }
-            runs.append((hand[k].code, suitColor(hand[k].suit)))
-        }
-        if a.action == .discard && a.cards.isEmpty { runs.append(("nothing", .white)) }
-        if let n = a.note { runs.append(((runs.isEmpty ? "" : "  ") + n, .white)) }
-        if let p = a.probability {
-            let pct = p >= 0.9995 || p == 0 ? String(format: "%.0f%%", p * 100) : String(format: "%.1f%%", p * 100)
-            runs.append(("   " + pct, .white))
-            if let se = a.stdError {
-                runs.append((String(format: " ±%.1f", se * 100), NSColor(calibratedWhite: 0.75, alpha: 1)))
+        func line(_ a: Advice, label: (String, NSColor)?) {
+            if let label { runs.append((label.0 + (tabbed ? "\t" : "  "), label.1)) }
+            for (i, k) in a.cards.enumerated() {
+                if i > 0 { runs.append(("  ", .white)) }
+                runs.append((hand[k].code, suitColor(hand[k].suit)))
             }
+            if a.action == .discard && a.cards.isEmpty { runs.append(("nothing", .white)) }
+            if let n = a.note { runs.append(((runs.isEmpty ? "" : "  ") + n, .white)) }
+            if let p = a.probability {
+                let pct = p >= 0.9995 || p == 0 ? String(format: "%.0f%%", p * 100) : String(format: "%.1f%%", p * 100)
+                runs.append(((tabbed ? "\t" : "   ") + pct, .white))
+                if let se = a.stdError { runs.append((String(format: " ±%.1f", se * 100), grey)) }
+            }
+        }
+        switch a.action {
+        case .play: line(a, label: ("PLAY", gold))
+        case .discard: line(a, label: ("DISCARD", gold))
+        case .none: line(a, label: nil)
+        }
+        for o in a.others {
+            runs.append(("\n", .white))
+            line(o, label: ("or", grey))
         }
         return runs
     }
@@ -168,6 +176,26 @@ struct OverlayLayout {
         let t = NSMutableAttributedString()
         for (s, c) in runs {
             t.append(NSAttributedString(string: s, attributes: [.font: f, .foregroundColor: c, .shadow: shadow]))
+        }
+        // Several lines with tab-separated columns: a left tab stop after each column's widest cell.
+        if t.string.contains("\t") {
+            var widths: [CGFloat] = []
+            var lineStart = 0
+            for lineStr in t.string.components(separatedBy: "\n") {
+                var colStart = lineStart
+                for (ci, cell) in lineStr.components(separatedBy: "\t").enumerated() {
+                    let w = t.attributedSubstring(from: NSRange(location: colStart, length: (cell as NSString).length)).size().width
+                    if ci >= widths.count { widths.append(w) } else { widths[ci] = max(widths[ci], w) }
+                    colStart += (cell as NSString).length + 1
+                }
+                lineStart += (lineStr as NSString).length + 1
+            }
+            let gap = size * 0.8
+            let ps = NSMutableParagraphStyle()
+            var x: CGFloat = 0
+            ps.tabStops = widths.dropLast().map { w in x += w + gap; return NSTextTab(textAlignment: .left, location: x) }
+            ps.lineSpacing = size * 0.15
+            t.addAttribute(.paragraphStyle, value: ps, range: NSRange(location: 0, length: t.length))
         }
         let measure = sizingText.map { NSAttributedString(string: $0, attributes: [.font: f]) } ?? t
         let pad = CGSize(width: size * 0.55, height: size * 0.3)

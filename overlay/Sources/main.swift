@@ -2,7 +2,7 @@ import AppKit
 
 // BalatroOverlay
 //   BalatroOverlay [--scan-key ctrl+opt+s] [--hide-key ctrl+opt+q] [--quit-key ctrl+opt+shift+q]
-//                  [--budget 5] [--solver-dir <repo>] [--random] [--game-dir <Balatro.love dir>] [--no-dock]
+//                  [--budget 5] [--options 3] [--solver-dir <repo>] [--random] [--game-dir <Balatro.love dir>] [--no-dock]
 //   BalatroOverlay parse <screenshot.png>               prints what the parser reads and the advice, as JSON
 //   BalatroOverlay preview <screenshot.png> <out.png>   same, plus the overlay drawn onto the screenshot
 
@@ -11,6 +11,7 @@ struct Options {
     var hideKey = "ctrl+opt+q"
     var quitKey = "ctrl+opt+shift+q"
     var budget = 5.0
+    var options = 3          // discards listed, best first
     var solverDir: String?
     var random = false
     var gameDir = GameAssets.defaultGameDir
@@ -29,6 +30,7 @@ struct Options {
             case "--hide-key": hideKey = next; i += 1
             case "--quit-key": quitKey = next; i += 1
             case "--budget": budget = Double(next) ?? budget; i += 1
+            case "--options": options = max(1, min(8, Int(next) ?? options)); i += 1
             case "--solver-dir": solverDir = NSString(string: next).expandingTildeInPath; i += 1
             case "--random": random = true      // placeholder solver: random cards and percentage
             case "--no-dock": dock = false      // no Dock icon (then only the hotkeys control the app)
@@ -54,7 +56,7 @@ func makeSolver(_ opts: Options) -> Solver {
         print("v2 solver not found (pass --solver-dir <repo>); using random picks")
         return RandomSolver()
     }
-    return V2Solver(dir: dir, budget: opts.budget)
+    return V2Solver(dir: dir, budget: opts.budget, topN: opts.options)
 }
 
 func describe(_ a: Advice, _ hand: [Card]) -> String {
@@ -63,6 +65,7 @@ func describe(_ a: Advice, _ hand: [Card]) -> String {
     if let p = a.probability { out += String(format: " %.2f%%", p * 100) }
     if let se = a.stdError { out += String(format: " ±%.2f", se * 100) }
     if let n = a.note { out += " (\(n))" }
+    for o in a.others { out += " | or " + describe(o, hand) }
     return out
 }
 
@@ -97,6 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         overlay.fontName = assets.registerFont()
         parser = Parser(assets: assets)
+        work.async { OCR.warmUp() }
 
         guard let scan = HotKeys.parse(opts.scanKey), let hide = HotKeys.parse(opts.hideKey),
               let quit = HotKeys.parse(opts.quitKey) else {
@@ -159,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if overlay.hasPlacement { overlay.showThinking() }
         Task { @MainActor in
             let shot: Shot
+            let tCap = Date()
             do { shot = try await Capture.game() } catch {
                 guard gen == self.generation else { return }
                 print("capture failed: \(error)")
@@ -168,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             guard gen == self.generation else { return }
             if !self.overlay.hasPlacement { self.overlay.showThinking(Placement.guess(for: shot)) }
+            let capture = Date().timeIntervalSince(tCap)
             let parser = self.parser!, solver = self.solver, prev = self.lastKnown
             self.work.async {
                 let img = RGBAImage(cgImage: shot.image)
@@ -189,8 +195,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.overlay.showMessage("Couldn't read the hand", placement: place)
                     }
                     let s = res.state
-                    print(String(format: "[read %.2fs, total %.2fs] deck=%@ discards=%@ hand=%@ remaining=%@ -> %@",
-                                 tParse, dt, s.deck ?? "?", s.discards.map(String.init) ?? "?",
+                    print(String(format: "[capture %.2fs, read %.2fs, total %.2fs] deck=%@ discards=%@ hand=%@ remaining=%@ -> %@",
+                                 capture, tParse, dt, s.deck ?? "?", s.discards.map(String.init) ?? "?",
                                  s.hand.map(\.code).joined(separator: " "),
                                  s.remainingSource.map { "\(s.remaining?.values.reduce(0, +) ?? 0) (\($0))" } ?? "?",
                                  advice.map { describe($0, s.hand) } ?? "-"))

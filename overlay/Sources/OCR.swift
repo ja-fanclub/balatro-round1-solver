@@ -23,6 +23,16 @@ struct TextBox: CustomStringConvertible {
 }
 
 enum OCR {
+    /// Vision loads its text model on the first request (~0.25 s); doing that at launch keeps it
+    /// out of the first scan.
+    static func warmUp() {
+        let ctx = CGContext(data: nil, width: 64, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 32))
+        if let img = ctx.makeImage() { _ = recognize(img) }
+    }
+
     static func recognize(_ image: CGImage) -> [TextBox] {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .accurate

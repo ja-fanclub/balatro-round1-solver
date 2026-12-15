@@ -798,7 +798,9 @@ static double RACE_BUDGET = 0;                    // env RACE_BUDGET (s): top le
 static int RACE_PROXY_TOP = 5;                    // env RACE_PROXY_TOP=k: top-level shortlist (d >= 3) by P(K, m + k), 0 = p0; computed in parallel
 static int RACE_SH = 0;                           // env RACE_SH=1: fixed-budget Sequential Halving at the top level (needs RACE_BUDGET)
 static int RESCORE_TOP = 0, RESCORE_IN = 0;     // env RESCORE / RESCORE_IN: fresh draws to re-score the chosen action (top / inner levels)
-static double RACE_SE = 0, RACE_RAW = 0, RACE_FRAC = 0.7; static int RACE_NRS = 0;   // RESCORE=-1: re-score with the budget left after racing (RACE_FRAC of it)
+static double RACE_SE = 0, RACE_RAW = 0, RACE_FRAC = 0.7; static int RACE_NRS = 0;
+static int RACE_TOPN = 1, RACE_NTOP = 0;          // env RACE_TOPN=n (<= 8, needs RACE_SH): halve down to n keeps and re-score them all
+static u64 RACE_TK[8]; static double RACE_TV[8], RACE_TSE[8];   // ... their keeps, values and standard errors, best first   // RESCORE=-1: re-score with the budget left after racing (RACE_FRAC of it)
 static int LAZYPROXY = 1;                         // env LAZYPROXY=0: compute p0 for every keep
 static int RACEPROXY_DP = 0;                      // env RACEPROXY_DP=1: old generic P_dp proxy
 static double sample_value(u64 K, u64 R, int m, int d, u64 seed, int s);
@@ -923,7 +925,7 @@ static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
         t /= c.n0; return COND ? cs[0].ub + (1 - cs[0].ub) * t : t; }
     double *val = calloc((size_t)A * c.nmax, sizeof(double)); int alive[1024], na = A, done = 0, nn = c.n0;
     for (int a = 0; a < A; a++) alive[a] = 1;
-    int lead = 0;
+    int lead = 0, topn = 1, topi[8] = {0};
     double t_start = t_race0;
     if (bestK && RACE_SH && RACE_BUDGET > 0){
         // Fixed-budget Sequential Halving (Karnin, Koren & Somekh 2013): ceil(log2 A) rounds with equal time; every
@@ -931,7 +933,8 @@ static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
         int rounds = 0; while ((1 << rounds) < A) rounds++; if (!rounds) rounds = 1;
         double tr = RACE_FRAC * RACE_BUDGET / rounds; static int ia[1 << 20], is_[1 << 20];
         double last_dt = 0; int last_items = 0, P = NWORK > 1 ? NWORK : 1;
-        for (int r = 0; r < rounds && na > 1; r++){
+        if (RACE_TOPN > 1) topn = RACE_TOPN < A ? RACE_TOPN : A;
+        for (int r = 0; r < rounds && na > topn; r++){
             double t0 = now();
             if (r > 0 && last_items){                             // would one more batch overrun the racing share? stop
                 int nb_ = (2 * P) / na; if (nb_ < 1) nb_ = 1;
@@ -950,12 +953,19 @@ static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
             double mean[1024]; int ord[1024], no = 0;
             for (int a = 0; a < A; a++) if (alive[a]){ double t = 0; for (int q = 0; q < done; q++) t += val[a*c.nmax+q]; mean[a] = t / done; ord[no++] = a; }
             for (int i = 1; i < no; i++){ int x = ord[i], j = i; while (j > 0 && mean[ord[j-1]] < mean[x]){ ord[j] = ord[j-1]; j--; } ord[j] = x; }
-            int keep = (no + 1) / 2; if (r == rounds - 1) keep = 1;
+            int keep = (no + 1) / 2; if (keep < topn || r == rounds - 1) keep = topn; if (keep > no) keep = no;
             for (int i = keep; i < no; i++){ alive[ord[i]] = 0; na--; }
             lead = ord[0];
         }
         if (na > 1){ double bm = -1; for (int a = 0; a < A; a++) if (alive[a]){   // stopped early: leader by mean
             double t = 0; for (int q = 0; q < done; q++) t += val[a*c.nmax+q]; t /= done; if (t > bm){ bm = t; lead = a; } } }
+        if (topn > 1){                                            // the best topn survivors by mean, leader first
+            double mean[1024]; int ord[1024], no = 0;
+            for (int a = 0; a < A; a++) if (alive[a]){ double t = 0; for (int q = 0; q < done; q++) t += val[a*c.nmax+q]; mean[a] = t / done; ord[no++] = a; }
+            for (int i = 1; i < no; i++){ int x = ord[i], j = i; while (j > 0 && mean[ord[j-1]] < mean[x]){ ord[j] = ord[j-1]; j--; } ord[j] = x; }
+            if (no > topn) no = topn;
+            for (int i = 0; i < no; i++) topi[i] = ord[i];
+            topn = no; lead = topi[0]; }
     } else
     while (1){
         double t_round = now(); int nitems = 0;
@@ -997,6 +1007,30 @@ static double race(u64 H, u64 R, int d, u64 seed, u64 *bestK, int *nused){
         // the in-sample mean. With RESCORE_IN at the inner levels too, the value is an unbiased estimate of the value of
         // the policy actually played, hence (in expectation) a lower bound on the optimum.
         u64 seed2 = mix(seed ^ 0x5eed5eedULL); double *rv;
+        if (rs < 0 && topn > 1){
+            // Top-n mode: the re-scoring budget is shared by the n keeps, on the same fresh draws; each gets an
+            // unbiased value and standard error, and they are ranked by those.
+            Cand tc[8]; for (int j = 0; j < topn; j++) tc[j] = cs[topi[j]];
+            int cap = 1 << 14, b = (NWORK > 1 ? NWORK : 1) * (RACE_BUDGET > 0 && d >= 4 ? 1 : 4), n = 0;
+            double *tv = malloc((size_t)topn * cap * sizeof(double));
+            int *ia = malloc((size_t)topn * b * sizeof(int)), *is_ = malloc((size_t)topn * b * sizeof(int));
+            while (n + b <= cap){ double tb = now(); int ni = 0;
+                for (int j = 0; j < topn; j++) for (int i = 0; i < b; i++){ ia[ni] = j; is_[ni] = n + i; ni++; }
+                if (NWORK > 1) race_parallel(tc, ia, is_, ni, R, d, seed2, tv, cap);
+                else for (int j = 0; j < topn; j++){ if (d == 2) leaf_on(tc[j].K, R);
+                    for (int i = 0; i < b; i++) tv[j * cap + n + i] = sample_value(tc[j].K, R, tc[j].m, d, seed2, n + i); leaf_off(); }
+                n += b; double dt = now() - tb;
+                if (n >= (RACE_BUDGET > 0 ? b : 2 * b) && (RACE_BUDGET <= 0 || now() - t_start + dt > RACE_BUDGET)) break; }
+            double mu[8], se[8]; int ord[8];
+            for (int j = 0; j < topn; j++){ double m = 0, sq = 0;
+                for (int i = 0; i < n; i++){ double v = COND ? tc[j].ub + (1 - tc[j].ub) * tv[j * cap + i] : tv[j * cap + i]; m += v; sq += v * v; }
+                m /= n; mu[j] = m; se[j] = n > 1 ? sqrt(fmax(sq / n - m * m, 0) / (n - 1)) : 0; ord[j] = j; }
+            for (int i = 1; i < topn; i++){ int x = ord[i], j = i; while (j > 0 && mu[ord[j-1]] < mu[x]){ ord[j] = ord[j-1]; j--; } ord[j] = x; }
+            for (int i = 0; i < topn; i++){ RACE_TK[i] = tc[ord[i]].K; RACE_TV[i] = mu[ord[i]]; RACE_TSE[i] = se[ord[i]]; }
+            RACE_NTOP = topn; RACE_NRS = n; RACE_SE = se[ord[0]]; *bestK = tc[ord[0]].K;
+            free(tv); free(ia); free(is_);
+            return mu[ord[0]];
+        }
         if (rs < 0){                                           // top level, budget mode: batches until the budget is used
             int cap = 1 << 16, b = (NWORK > 1 ? NWORK : 1) * (RACE_BUDGET > 0 && d >= 4 ? 1 : 4), n = 0; rv = malloc(cap * sizeof(double));
             int *ia = calloc(cap, sizeof(int)), *is_ = malloc(cap * sizeof(int));
@@ -1349,6 +1383,7 @@ int main(int argc, char **argv){
     if (getenv("RACE_DYN")) RACE_DYN = atoi(getenv("RACE_DYN"));
     if (getenv("RACE_PROXY_TOP")) RACE_PROXY_TOP = atoi(getenv("RACE_PROXY_TOP"));
     if (getenv("RACE_SH")) RACE_SH = atoi(getenv("RACE_SH"));
+    if (getenv("RACE_TOPN")){ RACE_TOPN = atoi(getenv("RACE_TOPN")); if (RACE_TOPN < 1) RACE_TOPN = 1; if (RACE_TOPN > 8) RACE_TOPN = 8; }
     if (getenv("RESCORE")) RESCORE_TOP = atoi(getenv("RESCORE"));
     if (getenv("RESCORE_IN")) RESCORE_IN = atoi(getenv("RESCORE_IN"));
     if (getenv("LAZYPROXY")) LAZYPROXY = atoi(getenv("LAZYPROXY"));
@@ -1387,11 +1422,12 @@ int main(int argc, char **argv){
         u64 H, seed0 = getenv("SEED") ? strtoull(getenv("SEED"), 0, 10) : 4242;
         int withR = getenv("RACE_R") != NULL;                // RACE_R=1: stdin "H R" pairs (any draw pile, e.g. mid-round)
         while (scanf("%" SCNu64, &H) == 1){
-            u64 R = ((1ULL << NT) - 1) & ~H, K = 0; int nu = 0; race_v1 = 0;
+            u64 R = ((1ULL << NT) - 1) & ~H, K = 0; int nu = 0; race_v1 = 0; RACE_NTOP = 0;
             if (withR && scanf("%" SCNu64, &R) != 1) break;
             double t0 = now(); double v = race(H, R, d, seed0, &K, &nu);
             if (RESCORE_TOP) printf("%" PRIu64 " %.6f %" PRIu64 " %.3f %d %lld se %.6f raw %.6f nrs %d\n", H, v, K, now() - t0, nu, race_v1, RACE_SE, RACE_RAW, RACE_NRS);
             else printf("%" PRIu64 " %.6f %" PRIu64 " %.3f %d %lld\n", H, v, K, now() - t0, nu, race_v1);
+            if (RACE_NTOP > 1){ printf("top"); for (int j = 0; j < RACE_NTOP; j++) printf(" %" PRIu64 " %.6f %.6f", RACE_TK[j], RACE_TV[j], RACE_TSE[j]); printf("\n"); }
             fflush(stdout);
         }
     } else if (!strcmp(mode, "evalK")){                // race args, then stdin lines "H K1 K2 ...": value of each keep under the

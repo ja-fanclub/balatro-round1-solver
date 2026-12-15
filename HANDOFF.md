@@ -78,7 +78,7 @@ Every card lies in some edge of a fresh deck, so **there are no dead cards at th
 | **`v2.c`** | **The solver** (~1,050 lines, single file, global state, fork-based parallelism). Section 3. |
 | `tests/regress.sh`, `tests/golden/` | Regression suite with golden outputs (section 5). |
 | `experiments/` | Round-4d instrumented copy `v2_exp.c` (dumps, node census, phase timers), `canon8.py`, category-8 dump. **Not** the solver. |
-| `overlay/` | macOS hotkey + screenshot + click-through overlay front end (Swift, `overlay/build.sh`). Reads deck, hand, discards and the draw pile from a screenshot, runs `v2 race` on it (`RACE_R=1`) and shows the discard (or winning play) with P(win). See `overlay/README.md`. Not part of the regression suite. |
+| `overlay/` | macOS hotkey + screenshot + click-through overlay front end (Swift, `overlay/build.sh`). Reads deck, hand, discards and the draw pile from a screenshot, runs `v2 race` on it (`RACE_R=1`, `RACE_TOPN=3`) and shows the top 3 discards (or the winning play) with P(win) ± SE. Screenshot reading takes ~0.23 s warm (OCR 0.09, hand 0.08, deck 0.035, table 0.03; Apple M-series). See `overlay/README.md`. Not part of the regression suite. |
 | `RESEARCH_4d.md` | Research and experiment plan for the next speedups (section 10). |
 | `results/` | Current reference data (section 8); `results/history/` holds superseded runs. |
 | `archive/` | Old sources and notes: `v1.c` (first exact last-layer solver, independent-set DFS, ground truth), `v2_round2.c`, `v2_round3_pre_mac.c`, `v2_round4_cert{1,2,3}.c`, `v2_round4_pre_dp1.c`, **`v2_round4_pre_refactor.c`** (last version with all removed modes), `draw_equiv.py`, `NOTES.md`, the old handoff. |
@@ -247,7 +247,7 @@ All golden outputs are otherwise byte-identical, and ASan + UBSan are clean.
 | `evalK` | as `race`; stdin `H K1 K2 …` | paired values of the keeps under the race policy (`NEVAL` draws, `SEED`) |
 | `vsample` | `H K n` | `X win V1` for n uniform draws (stratification data) |
 
-**Environment:** `RACE_R` (`race` reads `H R` pairs instead of openings, for any draw pile; used by `overlay/`), `THREADS` (worker processes, default 1, max 64), `CERT`, `BET_MAXN`, `COND`, `RACE_DUMP`, `PROGRESS`, `DFSMAX`, `NOCAT`, `CATPROF`, `NODP1`, `LAZYV1`, `BETDFS`, `SEEIE`, `RACE_BUDGET`, `RACE_FRAC`, `RESCORE`, `RESCORE_IN`, `SEED`, `NEVAL`, `LAZYPROXY`, `RACEPROXY_DP`, `SUFCUT` (suffix-memo cut rank, default 8, 0 = off), `NOINC` (disable `set_state_inc`).
+**Environment:** `RACE_R` (`race` reads `H R` pairs instead of openings, for any draw pile; used by `overlay/`), `RACE_TOPN` (with `RACE_SH` + `RESCORE=-1`: halve down to n keeps, re-score all n on shared fresh draws, print a second line `top K v se ...` best first; used by `overlay/` with n = 3; off by default, golden output unchanged), `THREADS` (worker processes, default 1, max 64), `CERT`, `BET_MAXN`, `COND`, `RACE_DUMP`, `PROGRESS`, `DFSMAX`, `NOCAT`, `CATPROF`, `NODP1`, `LAZYV1`, `BETDFS`, `SEEIE`, `RACE_BUDGET`, `RACE_FRAC`, `RESCORE`, `RESCORE_IN`, `SEED`, `NEVAL`, `LAZYPROXY`, `RACEPROXY_DP`, `SUFCUT` (suffix-memo cut rank, default 8, 0 = off), `NOINC` (disable `set_state_inc`).
 
 **Recommended runs:**
 - Exact-in-practice, 2 discards: `CERT=1e-9 THREADS=14 ./v2 cache/Standard.prob exact2 < openings`

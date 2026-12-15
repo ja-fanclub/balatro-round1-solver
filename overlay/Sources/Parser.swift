@@ -51,7 +51,10 @@ final class Parser: @unchecked Sendable {  // immutable after init
         var res = ParseResult()
         res.imageSize = CGSize(width: img.width, height: img.height)
         let W = Double(img.width), H = Double(img.height)
+        var tLast = Date(), times: [String] = []
+        func lap(_ name: String) { times.append(String(format: "%@ %.3f", name, Date().timeIntervalSince(tLast))); tLast = Date() }
         let texts = OCR.recognize(img.cgImage())
+        lap("ocr")
         res.debug.append("ocr: " + texts.map(\.description).joined(separator: " | "))
 
         // --- text anchors ---
@@ -70,7 +73,9 @@ final class Parser: @unchecked Sendable {  // immutable after init
         if res.state.discards == nil { res.state.warnings.append("discards not read") }
 
         // --- hand ---
+        lap("numbers")
         let (hand, cardH) = readHand(img, label: handLabel, count: handCount, debug: &res.debug)
+        lap("hand")
         res.state.hand = hand
         if let n = handCount, n != hand.count {
             res.state.warnings.append("read \(hand.count) cards but the label says \(n)")
@@ -80,11 +85,14 @@ final class Parser: @unchecked Sendable {  // immutable after init
         if let dl = deckLabel {
             res.state.deck = readDeck(img, label: dl, cardH: cardH, debug: &res.debug)
         }
+        lap("deck")
         if res.state.deck == nil { res.state.warnings.append("deck not recognised") }
 
         // --- remaining cards ---
         let handTop = Int(handLabel.map { $0.rect.minY - 1.2 * max(cardH, 1) } ?? 0.75 * H)
-        if let table = readTable(img, above: handTop, cardH: cardH, debug: &res.debug) {
+        let tableRead = readTable(img, above: handTop, cardH: cardH, debug: &res.debug)
+        lap("table")
+        if let table = tableRead {
             var rem: [String: Int] = [:]
             for (card, n) in table where n > 0 { rem[card.code] = n }
             res.state.remaining = rem
@@ -103,6 +111,7 @@ final class Parser: @unchecked Sendable {  // immutable after init
         } else {
             res.state.warnings.append("remaining cards unknown (hover the deck to show its table)")
         }
+        res.debug.append("time: " + times.joined(separator: ", "))
         return res
     }
 
@@ -226,18 +235,29 @@ final class Parser: @unchecked Sendable {  // immutable after init
         // The length estimate is only good to a few percent: refine it on one card.
         if !edges.isEmpty {
             let probe = edges[(edges.count - 1) / 2]
-            var best: (Float, Double) = (.infinity, scale)
-            for m in stride(from: 0.92, through: 1.0801, by: 0.02) {
-                if let r = match(probe, scale * m), r.score < best.0 { best = (r.score, scale * m) }
+            let mults = Array(stride(from: 0.92, through: 1.0801, by: 0.02))
+            var scores = [Float](repeating: .infinity, count: mults.count)
+            let s0 = scale
+            scores.withUnsafeMutableBufferPointer { out in
+                let out = out
+                DispatchQueue.concurrentPerform(iterations: mults.count) { i in
+                    out[i] = match(probe, s0 * mults[i])?.score ?? .infinity
+                }
             }
-            scale = best.1
+            if let i = scores.indices.min(by: { scores[$0] < scores[$1] }) { scale = s0 * mults[i] }
         }
         debug.append("hand: \(edges.count) borders, card height ≈ \(Int(scale * Double(GameAssets.cellH))) px")
 
+        var results = [(card: Card, score: Float, second: Float)?](repeating: nil, count: edges.count)
+        let sc = scale
+        results.withUnsafeMutableBufferPointer { out in
+            let out = out
+            DispatchQueue.concurrentPerform(iterations: edges.count) { i in out[i] = match(edges[i], sc) }
+        }
         var found: [(card: Card, score: Float, second: Float, x: Double)] = []
-        for e in edges {
+        for (e, m) in zip(edges, results) {
             let a = e.angle
-            if let m = match(e, scale) {
+            if let m {
                 found.append((m.card, m.score, m.second, e.x))
                 debug.append(String(format: "  x=%.0f angle=%.2f len=%d -> %@ score=%.4f next=%.4f",
                                     e.x, a, e.length, m.card.code, m.score, m.second))
@@ -284,16 +304,26 @@ final class Parser: @unchecked Sendable {  // immutable after init
             return s
         }
         // Coarse search (step 2) for every template, then refine the best few at step 1.
+        // Only the best `keepN` templates are refined, so a template is dropped as soon as it can't
+        // beat the current keepN-th best (the same result, far fewer sums).
+        let keepN = 8
         var scored: [(idx: Int, s: Float, dx: Int, dy: Int)] = []
+        var cutoff = Float.infinity
         for (ti, t) in templates.enumerated() {
             var best: (Float, Int, Int) = (.infinity, 0, 0)
             for dy in stride(from: 0, through: 2 * margin, by: 2) {
                 for dx in stride(from: 0, through: 2 * margin, by: 2) {
-                    let s = ssd(t.pix, dx, dy, limit: best.0)
+                    let s = ssd(t.pix, dx, dy, limit: min(best.0, cutoff))
                     if s < best.0 { best = (s, dx, dy) }
                 }
             }
+            guard best.0 < cutoff else { continue }
             scored.append((ti, best.0, best.1, best.2))
+            if scored.count >= keepN {
+                scored.sort { $0.s < $1.s }
+                scored.removeLast(scored.count - keepN)
+                cutoff = scored[keepN - 1].s
+            }
         }
         scored.sort { $0.s < $1.s }
         var refined: [(card: Card, s: Float)] = []
@@ -395,13 +425,20 @@ final class Parser: @unchecked Sendable {  // immutable after init
         let lx = label.midX - Double(rx0), ly = label.rect.minY - Double(ry0)
         var best: (s: Float, t: Int, cx: Double, by: Double, ch: Double) = (.infinity, -1, 0, 0, 0)
         let coarse = max(2.0, h / 60)
-        for ch in stride(from: 0.8 * h, through: 1.15 * h, by: 0.05 * h) {
-            for cx in stride(from: lx - 0.3 * h, through: lx + 0.3 * h, by: coarse) {
-                for by in stride(from: ly - 0.6 * h, through: ly, by: coarse) {
-                    if let r = score(cx, by, ch), r.0 < best.s { best = (r.0, r.1, cx, by, ch) }
+        let sizes = Array(stride(from: 0.8 * h, through: 1.15 * h, by: 0.05 * h))
+        var perSize = [(s: Float, t: Int, cx: Double, by: Double, ch: Double)](repeating: (.infinity, -1, 0, 0, 0), count: sizes.count)
+        perSize.withUnsafeMutableBufferPointer { out in
+            let out = out
+            DispatchQueue.concurrentPerform(iterations: sizes.count) { k in
+                let ch = sizes[k]
+                for cx in stride(from: lx - 0.3 * h, through: lx + 0.3 * h, by: coarse) {
+                    for by in stride(from: ly - 0.6 * h, through: ly, by: coarse) {
+                        if let r = score(cx, by, ch), r.0 < out[k].s { out[k] = (r.0, r.1, cx, by, ch) }
+                    }
                 }
             }
         }
+        for r in perSize where r.s < best.s { best = r }
         guard best.t >= 0 else { debug.append("deck: pile not found"); return nil }
         let c0 = best
         for ch in stride(from: c0.ch - 0.04 * h, through: c0.ch + 0.04 * h, by: 0.01 * h) {

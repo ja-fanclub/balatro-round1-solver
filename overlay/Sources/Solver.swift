@@ -1,13 +1,14 @@
 import Foundation
 
 /// What to do with the current hand.
-struct Advice {
+struct Advice: Sendable {
     enum Action { case play, discard, none }
     var action: Action
     var cards: [Int] = []          // indices into `state.hand`, in hand order
     var probability: Double?       // P(clearing the blind) under this advice
     var stdError: Double?          // standard error of `probability` when it is a sampled estimate
     var note: String?              // shown instead of cards when nothing can be advised
+    var others: [Advice] = []      // runner-up discards, best first (shown under this one)
 }
 
 protocol Solver: Sendable {
@@ -30,6 +31,7 @@ struct RandomSolver: Solver {
 final class V2Solver: Solver, @unchecked Sendable {
     let dir: String          // repository root: holds `v2` and `cache/*.prob`
     let budget: Double       // seconds per race solve (d >= 2)
+    let topN: Int            // discards shown (best first)
     private let lock = NSLock()
     private var running: Process?
     private var probs: [String: Prob] = [:]
@@ -40,9 +42,10 @@ final class V2Solver: Solver, @unchecked Sendable {
         var edges: [UInt64] = []
     }
 
-    init(dir: String, budget: Double) {
+    init(dir: String, budget: Double, topN: Int = 3) {
         self.dir = dir
         self.budget = budget
+        self.topN = topN
     }
 
     static func findRepo(near bundle: URL) -> String? {
@@ -114,8 +117,14 @@ final class V2Solver: Solver, @unchecked Sendable {
         guard let out = runRace(name: name, d: min(d, 4), H: H, R: R) else {
             return Advice(action: .none, note: "Solver failed")
         }
-        return Advice(action: .discard, cards: handBits.indices.filter { handBits[$0] & out.keep == 0 },
-                      probability: out.value, stdError: d >= 2 ? out.se : nil)   // d = 1 is exact
+        func discard(_ keep: UInt64, _ v: Double, _ se: Double?) -> Advice {
+            Advice(action: .discard, cards: handBits.indices.filter { handBits[$0] & keep == 0 },
+                   probability: v, stdError: d >= 2 ? se : nil)   // d = 1 is exact
+        }
+        guard let top = out.top, let first = top.first else { return discard(out.keep, out.value, out.se) }
+        var a = discard(first.keep, first.value, first.se)
+        a.others = top.dropFirst().map { discard($0.keep, $0.value, $0.se) }
+        return a
     }
 
     private func slot(_ p: Prob, _ c: Card, taken: UInt64, checkered: Bool) -> UInt64? {
@@ -128,7 +137,8 @@ final class V2Solver: Solver, @unchecked Sendable {
     }
 
     /// `v2 race` with the recommended ~budget-seconds settings (HANDOFF.md section 4); d = 1 is exact.
-    private func runRace(name: String, d: Int, H: UInt64, R: UInt64) -> (value: Double, keep: UInt64, se: Double?)? {
+    private func runRace(name: String, d: Int, H: UInt64, R: UInt64)
+        -> (value: Double, keep: UInt64, se: Double?, top: [(keep: UInt64, value: Double, se: Double)]?)? {
         let levels: [Int: [String]] = [
             1: [],
             2: ["16", "16", "4096", "0", "2"],
@@ -147,6 +157,7 @@ final class V2Solver: Solver, @unchecked Sendable {
         env["RESCORE"] = "-1"
         env["RESCORE_IN"] = "8"
         env["RACE_SH"] = "1"
+        env["RACE_TOPN"] = String(topN)   // best `topN` keeps, each re-scored with its own standard error
         proc.environment = env
         let input = Pipe(), output = Pipe()
         proc.standardInput = input
@@ -162,10 +173,21 @@ final class V2Solver: Solver, @unchecked Sendable {
         proc.waitUntilExit()
         lock.lock(); if running === proc { running = nil }; lock.unlock()
         // "H value K seconds samples V1calls se <SE> raw <mean> nrs <n>" (se: of the re-scored value)
-        let f = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isWhitespace)
-        guard proc.terminationStatus == 0, f.count >= 3, let v = Double(f[1]), let k = UInt64(f[2]) else { return nil }
+        // With RACE_TOPN, a second line "top K1 v1 se1 K2 v2 se2 ...", best first.
+        let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+        guard proc.terminationStatus == 0, let main = lines.first else { return nil }
+        let f = main.split(whereSeparator: \.isWhitespace)
+        guard f.count >= 3, let v = Double(f[1]), let k = UInt64(f[2]) else { return nil }
         let se = f.firstIndex(of: "se").flatMap { $0 + 1 < f.count ? Double(f[$0 + 1]) : nil }
-        return (v, k, se)
+        var top: [(keep: UInt64, value: Double, se: Double)]?
+        if let t = lines.first(where: { $0.hasPrefix("top ") }) {
+            let g = t.split(whereSeparator: \.isWhitespace).dropFirst().map(String.init)
+            top = stride(from: 0, to: g.count - 2, by: 3).compactMap { i in
+                guard let kk = UInt64(g[i]), let vv = Double(g[i + 1]), let ss = Double(g[i + 2]) else { return nil }
+                return (kk, vv, ss)
+            }
+        }
+        return (v, k, se, top)
     }
 
     func cancel() {
