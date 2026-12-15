@@ -17,5 +17,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>14.0</string>
 </dict></plist>
 PLIST
-codesign --force --sign - --identifier local.balatro-overlay "$APP"
+# Sign with the local certificate if it exists: its signature stays the same across rebuilds, so macOS
+# keeps the Screen Recording permission. Without it, an ad-hoc signature (re-asks after every build).
+IDENTITY="BalatroOverlay Local Signing"
+if security find-certificate -c "$IDENTITY" >/dev/null 2>&1; then
+  codesign --force --sign "$IDENTITY" --identifier local.balatro-overlay "$APP"
+else
+  echo "note: no '$IDENTITY' certificate; signing ad hoc (see README: Stable signing)"
+  codesign --force --sign - --identifier local.balatro-overlay "$APP"
+fi
 echo "built $PWD/$APP"

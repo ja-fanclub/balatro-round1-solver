@@ -28,8 +28,28 @@ open overlay/BalatroOverlay.app
 ```
 
 On first launch macOS asks for **Screen Recording** permission (System Settings → Privacy & Security →
-Screen & System Audio Recording). Allow it, then quit and reopen the app. Rebuilding changes the ad-hoc
-signature, so macOS may ask again after a rebuild.
+Screen & System Audio Recording). Allow it, then quit and reopen the app.
+
+### Stable signing (so rebuilds keep the permission)
+
+macOS ties the permission to the app's signature. `build.sh` signs with a local self-signed certificate
+named "BalatroOverlay Local Signing" when the login keychain has one, so every build has the same
+signature. Without it the build is signed ad hoc and macOS asks again after each rebuild. To create the
+certificate on a new Mac (it can only sign, is valid 10 years, and is not trusted for anything else):
+
+```bash
+cd "$(mktemp -d)" && umask 077
+printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=BalatroOverlay Local Signing\n[ext]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n' > c.cnf
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config c.cnf -keyout k.pem -out c.pem
+openssl pkcs12 -export -inkey k.pem -in c.pem -name "BalatroOverlay Local Signing" -out i.p12 \
+    -passout pass:tmp -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
+security import i.p12 -k ~/Library/Keychains/login.keychain-db -P tmp -T /usr/bin/codesign
+rm k.pem i.p12
+```
+
+After switching from ad hoc to the certificate, clear the old permission once with
+`tccutil reset ScreenCapture local.balatro-overlay`, reopen the app and allow it. To remove the
+certificate: Keychain Access → My Certificates → "BalatroOverlay Local Signing" → Delete.
 
 Options (run the binary directly to pass them):
 
