@@ -1,4 +1,8 @@
-"""Symmetry tests: computed groups, invariance of the win family, exact orbit counts."""
+"""Symmetry groups of the win hypergraphs: orders, invariance of every element, exact orbit counts.
+
+Run: .venv/bin/python tests/test_symmetry.py (or pytest)."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # repo root
 import rules
 import hypergraph as hg
 import symmetry as sy
@@ -33,14 +37,15 @@ def test_tjq_claim_and_its_failure_on_plasma():
     assert not sy.preserves(q, eq, swap(10, 11))
 
 
-def test_erratic_usually_trivial():
+def test_erratic_decks_have_no_symmetry():
+    # random deck contents break every suit and rank symmetry (seeds 0-2)
     for seed in range(3):
         order, _ = sy.automorphisms(rules.erratic(seed))
-        assert order >= 1
+        assert order == 1, seed
 
 
 if __name__ == "__main__":
     test_groups()
     test_tjq_claim_and_its_failure_on_plasma()
-    test_erratic_usually_trivial()
+    test_erratic_decks_have_no_symmetry()
     print("symmetry OK")

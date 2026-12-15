@@ -3,7 +3,7 @@
 #   tests/regress.sh [binary] [outdir]          run all checks, write normalised outputs to outdir
 #   tests/regress.sh ./v2 tests/golden          (re)create the golden set
 #   diff -r tests/golden <outdir>               must be empty
-# Full run ~3-4 min on 14 cores (THREADS=14).
+# Full run ~5 min on 14 cores (THREADS=14).
 set -euo pipefail
 BIN=${1:-./v2}; OUT=${2:-/tmp/v2_regress}; T=${THREADS:-14}
 cd "$(dirname "$0")/.."
@@ -46,6 +46,14 @@ echo $CK | CERT=1e-9 THREADS=$T $BIN cache/Checkered.prob exact2 | strip_t > "$O
 COND=1 $BIN cache/Standard.prob race 2 5 32 256 0 2 5 < results/openings9.txt | awk '{$4="T"; print}' > "$OUT/race_d2.txt"
 head -2 results/openings9.txt | $BIN cache/Standard.prob race 3 5 16 64 0 2  3 8 32 0 1.5  3 | awk '{$4="T"; print}' > "$OUT/race_d3.txt"
 
-# 7. draw sampler
+# 7. round 7: exact count control vs P_see; control variates through the worker pool (and the same values with
+#    per-batch forks); paired keep values with control variates
+for d in Standard Checkered; do $BIN cache/$d.prob cvcheck 1000 > "$OUT/cvcheck_$d.txt"; done
+COND=1 RACE_CV=1 THREADS=$T $BIN cache/Standard.prob race 2 5 32 256 0 2 5 < results/openings9.txt | awk '{$4="T"; print}' > "$OUT/race_cv_d2.txt"
+COND=1 RACE_CV=1 RACE_POOL=0 THREADS=$T $BIN cache/Standard.prob race 2 5 32 256 0 2 5 < results/openings9.txt | awk '{$4="T"; print}' > "$OUT/race_cv_d2_fork.txt"
+cmp -s "$OUT/race_cv_d2.txt" "$OUT/race_cv_d2_fork.txt" || echo "regress: pool and fork outputs differ" >&2
+echo "$OA 141287512604672 141287277723648 141287546159104" | COND=1 RACE_CV=1 NEVAL=512 THREADS=$T $BIN cache/Standard.prob evalK 2 16 16 4096 0 2 0 | strip_t > "$OUT/evalK_cv.txt"
+
+# 8. draw sampler
 $BIN cache/Standard.prob vsample $OA 141287546159104 300 > "$OUT/vsample.txt"
 echo "regress: outputs in $OUT"

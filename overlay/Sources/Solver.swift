@@ -17,7 +17,14 @@ protocol Solver: Sendable {
     func cancel()
 }
 
-/// Placeholder: five random hand cards and a random percentage.
+/// No solver available: every scan shows `note` instead of advice.
+struct UnavailableSolver: Solver {
+    let note: String
+    func advise(_ state: GameState) -> Advice { Advice(action: .none, note: note) }
+    func cancel() {}
+}
+
+/// Placeholder (`--random`): five random hand cards and a random percentage, for testing the display.
 struct RandomSolver: Solver {
     func advise(_ state: GameState) -> Advice {
         Advice(action: .none, cards: Array(Array(state.hand.indices).shuffled().prefix(5)).sorted(),

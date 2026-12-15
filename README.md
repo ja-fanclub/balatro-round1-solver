@@ -46,7 +46,7 @@ and Balatro installed through Steam for the overlay.
 ```bash
 # Solver
 python3 -m venv .venv && .venv/bin/pip install numpy python-igraph
-.venv/bin/python test_rules.py && .venv/bin/python test_symmetry.py   # builds the winning-hand tables
+.venv/bin/python tests/test_rules.py && .venv/bin/python tests/test_symmetry.py   # builds the winning-hand tables
 .venv/bin/python export_problems.py                                    # writes cache/<deck>.prob
 clang -O3 -mcpu=native -Wall -Wextra -o v2 v2.c -lm
 
@@ -74,7 +74,8 @@ The overlay asks for Screen Recording permission on first launch (it needs to sc
   own card and deck-back images for the hand and deck, then `v2` on the result.
 
 The full technical record (architecture, invariants, measurements, what was tried and rejected) is
-[`HANDOFF.md`](HANDOFF.md). Tests: `tests/regress.sh ./v2 <outdir> && diff -r tests/golden <outdir>`.
+[`HANDOFF.md`](HANDOFF.md). Tests: `tests/regress.sh ./v2 <outdir> && diff -r tests/golden <outdir>` (solver) and
+`tests/test_rules.py`, `tests/test_symmetry.py` (rules and symmetry).
 
 ## Layout
 
@@ -84,6 +85,7 @@ The full technical record (architecture, invariants, measurements, what was trie
 | `rules.py`, `hypergraph.py`, `symmetry.py`, `export_problems.py`, `decode.py` | Rules, winning sets, symmetry groups, export to the solver's format |
 | `cache/` | Precomputed problem files for each deck |
 | `overlay/` | The macOS overlay app |
-| `tests/` | Regression suite and golden outputs |
+| `tests/` | Solver regression suite with golden outputs; Python tests of the rules and symmetry |
 | `results/` | Reference solves and accuracy data |
-| `experiments/`, `archive/` | Instrumented builds and older versions (history only) |
+| `experiments/combined/` | Combined-time benchmark harness (plays whole rounds following the advice) |
+| `archive/` | Instrumented builds and older versions (history only) |

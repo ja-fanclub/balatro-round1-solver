@@ -2,7 +2,7 @@
 
 **Update (round 5, 2026-12-14):** #1 (suffix memo, cut 8) and #2 (aggregated corrections) are implemented in `v2.c`; measured results are in `HANDOFF.md` §3.2, §3.6 and §6. The text below is the original plan.
 
-Status at writing: research only. **`v2.c` was not modified** (md5 `02902bfd…` before and after). Measurements come from an instrumented copy, `experiments/v2_exp.c`. Every regression test and the nine exact-opening benchmarks are unchanged.
+Status at writing: research only. **`v2.c` was not modified** (md5 `02902bfd…` before and after). Measurements come from an instrumented copy, `archive/round4d/v2_exp.c`. Every regression test and the nine exact-opening benchmarks are unchanged.
 
 Reference workload: the handoff's test action (`exactK 141287546224992 141287546159104`, keep 4 / draw 4, 98,591 orbits), single thread, Apple M4 Pro P-core (128 KB L1D, 16 MB L2, 128 B lines). Current time: **2.7 s**.
 
@@ -38,7 +38,7 @@ Reference workload: the handoff's test action (`exactK 141287546224992 141287546
 
 Both preserve P(F_s ∪ U) exactly.
 
-**Measured** (`experiments/canon8.py` on the 133,150 category-8 misses):
+**Measured** (`archive/round4d/canon8.py` on the 133,150 category-8 misses):
 
 | Rule | Classes / raw keys | Max value spread in a class | DP states avoidable |
 |---|---|---|---|
@@ -162,7 +162,7 @@ Using it for `catP` keys themselves isn't worth it: lookups are ~1% of time.
 
 | Id | Harness | Inputs | Pass criterion | Metric |
 |---|---|---|---|---|
-| B1 | `dp1replay`: rebuild (K, deck) from dumped category-8 keys, run `P_dp1` variants | `experiments/cat8_misses_testaction.txt` (133,150 subproblems with exact values); add dumps from opening A's keep-3 winner and a Plasma action | every value **bitwise equal** to the dump | ns per subproblem, states per subproblem |
+| B1 | `dp1replay`: rebuild (K, deck) from dumped category-8 keys, run `P_dp1` variants | `archive/round4d/cat8_misses_testaction.txt` (133,150 subproblems with exact values); add dumps from opening A's keep-3 winner and a Plasma action | every value **bitwise equal** to the dump | ns per subproblem, states per subproblem |
 | B2 | same replay: partial-direct addressing, table-driven transitions | B1 | bitwise equal | ns/state; IPC and branch-miss rate if counters become available |
 | B3 | suffix memo (cut c ∈ {6, 7, 8}; hashed vs dense ranking; with and without L1/L2 normalisation) | B1 replay in original call order (memo warm-up matters) | bitwise equal | total time, memo size, hit rate |
 | B4 | `setstate_replay`: replay one action's draws through current vs aggregated-delta + int32 NEON zeta | draws of the test action and the keep-3 winner | F tables bitwise equal, U ⊇ current, V1 values equal | µs per draw |
@@ -195,10 +195,10 @@ Items 1 + 2 + 4 together plausibly give **~1.5–1.7×** on the exhaustive solve
 
 ## Files
 
-- `experiments/v2_exp.c`: instrumented copy. Env: `DUMP8=file` dumps category-8 misses; `SUFCENSUS=1` runs the node census; `H1BITS=n` sets the table size; `MAXABS=1` reports the largest count; prints phase timers.
-- `experiments/canon8.py`: canonicalisation analysis.
-- `experiments/cat8_misses_testaction.txt`: 133,150 category-8 subproblems with exact values and state counts (B1 input).
-- `experiments/v2c_md5_at_start.txt`: `v2.c` checksum (unchanged).
+- `archive/round4d/v2_exp.c`: instrumented copy. Env: `DUMP8=file` dumps category-8 misses; `SUFCENSUS=1` runs the node census; `H1BITS=n` sets the table size; `MAXABS=1` reports the largest count; prints phase timers.
+- `archive/round4d/canon8.py`: canonicalisation analysis.
+- `archive/round4d/cat8_misses_testaction.txt`: 133,150 category-8 subproblems with exact values and state counts (B1 input).
+- `archive/round4d/v2c_md5_at_start.txt`: `v2.c` checksum (unchanged).
 
 
 ## Round 6: literature review (papers ≤ 20 years old) and what came of it (2026-12-14)

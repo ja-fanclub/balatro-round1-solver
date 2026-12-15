@@ -9,7 +9,7 @@ Read this first. Everything here was measured; the "tried and rejected" list (se
 ```bash
 cd balatro_r1
 python3 -m venv .venv && .venv/bin/pip install numpy python-igraph    # once
-.venv/bin/python test_rules.py && .venv/bin/python test_symmetry.py  # builds cache/edges_*.pkl (~20 s)
+.venv/bin/python tests/test_rules.py && .venv/bin/python tests/test_symmetry.py  # builds cache/edges_*.pkl (~20 s)
 .venv/bin/python export_problems.py                                   # cache/<deck>.prob
 .venv/bin/python -c "import rules,symmetry as sy
 for f in (rules.standard,rules.plasma,rules.abandoned):
@@ -72,12 +72,12 @@ Every card lies in some edge of a fresh deck, so **there are no dead cards at th
 | `rules.py` | Balatro evaluation, `Problem` definitions, `erratic(seed)`. Ground truth for all rules. Types sorted by (rank 2..14, suit S, H, C, D). |
 | `hypergraph.py` | Brute-force minimal edges, cached in `cache/edges_<name>.pkl`. |
 | `symmetry.py` | Automorphisms (bliss), group closure, Burnside counts. |
-| `test_rules.py`, `test_symmetry.py` | Threshold tests, closed-form edge counts, group orders, orbit counts. |
 | `export_problems.py` | Writes `cache/<deck>.prob` for C, plus `cache/Checkered.prob` and `Checkered.grp` (physical cards, section 2.1). |
 | `decode.py` | Standard mask → cards. |
-| **`v2.c`** | **The solver** (~1,050 lines, single file, global state, fork-based parallelism). Section 3. |
-| `tests/regress.sh`, `tests/golden/` | Regression suite with golden outputs (section 5). |
-| `experiments/` | Round-4d instrumented copy `v2_exp.c` (dumps, node census, phase timers), `canon8.py`, category-8 dump. **Not** the solver. |
+| **`v2.c`** | **The solver** (~1,750 lines, single file, global state, fork-based parallelism). Section 3. |
+| `experiments/combined/` | Combined-time harness (round 7, section 13): `sim.py` plays seeded rounds, `bench.py` gen/run/eval/report. |
+| `tests/` | `regress.sh` + `golden/`: regression suite of the C solver (section 5). `test_rules.py`, `test_symmetry.py`: threshold tests, closed-form edge counts, group orders, orbit counts (run as scripts, or with pytest). |
+| `archive/round4d/` | Round-4d instrumented copy `v2_exp.c` (dumps, node census, phase timers), `canon8.py`, category-8 dump (B1 input in `RESEARCH_4d.md`). **Not** the solver. |
 | `overlay/` | macOS hotkey + screenshot + click-through overlay front end (Swift, `overlay/build.sh`). Reads deck, hand, discards and the draw pile from a screenshot, runs `v2 race` on it (`RACE_R=1`, `RACE_TOPN=3`) and shows the top 3 discards (or the winning play) with P(win) ± SE. Screenshot reading takes ~0.23 s warm (OCR 0.09, hand 0.08, deck 0.035, table 0.03; Apple M-series). See `overlay/README.md`. Not part of the regression suite. |
 | `RESEARCH_4d.md` | Research and experiment plan for the next speedups (section 10). |
 | `results/` | Current reference data (section 8); `results/history/` holds superseded runs. |
@@ -211,7 +211,7 @@ Round 6 additions (all outputs unchanged unless the new env knobs are set):
 - **`evalK` mode** (race args; stdin `H K1 K2 …`): values each keep under the race policy below it on the same `NEVAL` fresh draws (paired), with the difference to K1 and its SE. Used for the accuracy table (7.4). (Bug fixed: the serial path computed K2's p0 against a leftover sub-deck; thread-independent now. All reported numbers used 14 threads and were unaffected.)
 - **Sequential Halving (`RACE_SH=1`, needs `RACE_BUDGET`)** at the top level (Karnin, Koren & Somekh 2013): ⌈log₂A⌉ rounds of equal time; survivors share sample indices (common random numbers), and the better half by mean goes on. With shortlist 16 it beats the z-elimination race at 5 s (7.4).
 - **Leaf contexts (`RACE_INC`, default on):** every d = 2 race action gets the `set_state_inc` context of CERT's bet samples (edges narrowed to K ∪ R, `P_ie`). Race d = 3: 2.14 → 1.77 s, identical output.
-- **Dynamic work handout (`RACE_DYN`, default on):** workers take contiguous chunks from a shared counter instead of i mod THREADS, so E-core workers no longer hold up each round. −6.9% at d = 3 on 14 workers, identical output.
+- **Dynamic work handout:** workers take contiguous chunks from a shared counter instead of i mod THREADS, so E-core workers no longer hold up each round. −6.9% at d = 3 on 14 workers, identical output. (The static assignment and its `RACE_DYN` switch were removed in the round-7 cleanup.)
 - **Top-level shortlist for d ≥ 3 by P(K, m + 5) (`RACE_PROXY_TOP`, default 5; 0 = p0)**, computed in parallel. For d = 2, p0 stays (it ranks best there, 7.2). The shortlisted keeps keep exact p0 for `COND`. The budget clock now starts before the shortlist. It fixed the one large miss at 5 s (opening 361616245760: +1.18 pts at d = 3, +0.95 at d = 4); the other openings gave the same pick or a −0.09 to 0 pt tie. This intentionally changed `race_d3` in the golden set (opening 2's pick).
 
 ### 3.10 What the refactor removed (all recoverable from `archive/v2_round4_pre_refactor.c`)
@@ -246,10 +246,11 @@ All golden outputs are otherwise byte-identical, and ASan + UBSan are clean.
 | `race` | `d`, then per depth 2..d `shortlist n0 nmax proxy_extra z`, then `v1topk`; stdin openings | `H value K seconds samples V1calls` (+ `se raw nrs` with `RESCORE`) |
 | `evalK` | as `race`; stdin `H K1 K2 …` | paired values of the keeps under the race policy (`NEVAL` draws, `SEED`) |
 | `vsample` | `H K n` | `X win V1` for n uniform draws (stratification data) |
+| `cvcheck` | `n` | exact count control `cv_count` (m′ = 1, 2) vs `P_see` on n random states; exits 1 on a mismatch |
 
-**Environment (round 7, section 13):** `RACE_POOL` (persistent worker pool, default 1), `RACE_CV` (control variates: 1 = top level, 2 = every level), `RACE_CVM` (control horizon m′; default 2 at d = 2, 3 above), `RACE_CVB` (fixed β), `RACE_ADAPT` (1 = z/ε stop, 2 = expected-opportunity-cost stop), `ADAPT_Z` (2.5), `ADAPT_EPS` (0.001), `ADAPT_EOC` (0.0003), `ADAPT_MIN` (16), `RACE_BATCH` (2). `evalK` also takes `RACE_R=1` (`H R K1 K2 …`) and `RACE_CV`.
+**Environment (round 7, section 13):** `RACE_POOL` (persistent worker pool, default 1), `RACE_CV=1` (control variates at the top level), `RACE_CVM` (control horizon m′; default 2 at d = 2, 3 above), `RACE_ADAPT` (1 = z/ε stop, 2 = expected-opportunity-cost stop), `ADAPT_Z` (2.5), `ADAPT_EPS` (0.001), `ADAPT_EOC` (0.0003), `ADAPT_MIN` (16). `evalK` also takes `RACE_R=1` (`H R K1 K2 …`) and `RACE_CV`.
 
-**Environment:** `RACE_R` (`race` reads `H R` pairs instead of openings, for any draw pile; used by `overlay/`), `RACE_TOPN` (with `RACE_SH` + `RESCORE=-1`: halve down to n keeps, re-score all n on shared fresh draws, print a second line `top K v se ...` best first; used by `overlay/` with n = 3; off by default, golden output unchanged), `THREADS` (worker processes, default 1, max 64), `CERT`, `BET_MAXN`, `COND`, `RACE_DUMP`, `PROGRESS`, `DFSMAX`, `NOCAT`, `CATPROF`, `NODP1`, `LAZYV1`, `BETDFS`, `SEEIE`, `RACE_BUDGET`, `RACE_FRAC`, `RESCORE`, `RESCORE_IN`, `SEED`, `NEVAL`, `LAZYPROXY`, `RACEPROXY_DP`, `SUFCUT` (suffix-memo cut rank, default 8, 0 = off), `NOINC` (disable `set_state_inc`).
+**Environment:** `RACE_R` (`race` reads `H R` pairs instead of openings, for any draw pile; used by `overlay/`), `RACE_TOPN` (with `RACE_SH` + `RESCORE=-1`: halve down to n keeps, re-score all n on shared fresh draws, print a second line `top K v se ...` best first; used by `overlay/` with n = 3; off by default, golden output unchanged), `THREADS` (worker processes, default 1, max 64), `CERT`, `BET_MAXN`, `COND`, `RACE_DUMP`, `PROGRESS`, `DFSMAX`, `NOCAT`, `CATPROF`, `NODP1`, `LAZYV1`, `BETDFS`, `SEEIE`, `RACE_BUDGET`, `RACE_FRAC`, `RESCORE`, `RESCORE_IN`, `SEED`, `NEVAL` (2 … 65,536), `LAZYPROXY`, `RACEPROXY_DP`, `RACE_INC`, `RACE_PROXY_TOP`, `SUFCUT` (suffix-memo cut rank, default 8, 0 = off), `NOINC` (disable `set_state_inc`).
 
 **Recommended runs:**
 - Exact-in-practice, 2 discards: `CERT=1e-9 THREADS=14 ./v2 cache/Standard.prob exact2 < openings`
@@ -269,7 +270,7 @@ All golden outputs are otherwise byte-identical, and ASan + UBSan are clean.
 
 ## 5. Validation (run after ANY change to `v2.c`)
 
-`tests/regress.sh ./v2 <outdir>` then `diff -r tests/golden <outdir>` must be empty (~3.5 min on 14 cores). It covers:
+`tests/regress.sh ./v2 <outdir>` then `diff -r tests/golden <outdir>` must be empty (~5 min on 14 cores). It covers:
 - `validate`, `catcheck` and `dp1check` on Standard, Abandoned, Plasma and Checkered; Painted `validate`
 - the V1 regression on 4,000 states (values and keeps)
 - `bench_v1` values
@@ -277,7 +278,10 @@ All golden outputs are otherwise byte-identical, and ASan + UBSan are clean.
 - fully exact `exact2` on opening B with its per-action log
 - CERT on the 9 openings plus one Abandoned, one Plasma, one Painted (283794796708384) and one Checkered (565428150616256) opening
 - `race` at d = 2 (9 openings) and d = 3 (2 openings)
+- round 7: `cvcheck` (Standard, Checkered); `race` d = 2 with control variates through the worker pool, and the same with per-batch forks (`RACE_POOL=0`; the script warns if the two differ); `evalK` with control variates
 - `vsample`
+
+The Python side has its own tests: `tests/test_rules.py` and `tests/test_symmetry.py` (run them after changing `rules.py`, `hypergraph.py` or `symmetry.py`).
 
 Timings are stripped; everything else is deterministic (checked by running it twice).
 
@@ -465,7 +469,7 @@ Totals validated so far:
 16. A giant fixed hash table for every DP call: cache misses. Fixed with capacity per m.
 17. **Lazy best-first selection in V1** instead of sorting: slower (3.4 → 4.4 s); the loop visits many keeps. A max-heap is used.
 18. Bigger/smaller DP hash tables (2¹⁰–2¹⁴ slots): < 8% effect; not memory-bound. Swiss/cuckoo/Robin Hood tables would target the wrong bottleneck.
-19. Exhaustive-enumeration scaling beyond 10 workers: the E-cores add little (flattens past 10 workers = P-cores). (For race, the static i mod THREADS assignment made E-core workers stragglers; dynamic chunks fixed that: −6.9%, round 6.)
+19. Exhaustive-enumeration scaling beyond 10 workers: the E-cores add little (flattens past 10 workers = P-cores). **Not true for `race` on an idle machine** (round-7 recheck, section 13): 14 workers beat 10 by 6–18%, and 18 beat 14 by another 4–8%. (For race, the static i mod THREADS assignment made E-core workers stragglers; dynamic chunks fixed that: −6.9%, round 6.)
 20. GPU batching of category DPs: rejected on paper (layers ~22 states, calls come one at a time from V1's branch and bound); see `RESEARCH_4d.md` §6.
 21. A global precompiled ZDD/MDD of the win function (rejected on paper, 2026-12-14). Each query would restrict it to (K, deck) and count by cardinality, at O(|DD| · m). The per-call rank DP is already a reduced, instance-restricted MDD of ≤ 290 nodes, with pruning by draws left and chip thresholds, which a global diagram can't do. The only decision-diagram idea that pays here is cross-call node sharing, which is step 12.1 (suffix memo). Its ceiling: the DP is ~46% of Standard exhaustive time, and full reduction cuts expansions 3.4×, so ≤ 1.5× end to end.
 22. **Interleaved memo slots** (key + value in one 32-byte slot, no separate used-byte array) for the `catP` table and the suffix memo: 3–4% *slower*. The 2 MB used-byte array stays in L2 and filters most probes.
@@ -475,11 +479,12 @@ Totals validated so far:
 26. **Information-relaxation upper bound** (Brown, Smith & Sun 2010; round 6). Bound = E over deck shuffles of max_K [p0(K) + 1{no immediate win}·V1(K ∪ X_K)], i.e. the clairvoyant value minus the zero-mean penalty 1{win} − p0(K). It is valid but loose: 0.72 vs exact 0.597 and 1.09 vs 0.86 at 2 discards (256 scenarios). An extra penalty λ·(1{K + next m+5 cards win} − P(K, m+5)) only loosens it (λ = 0.2 … 1.0 → 0.75 … 1.21). The max over ~200 keeps picks the luckiest; a penalty that removes that needs near-exact action values. Useless both for screening and for bracketing d ≥ 3 accuracy. (The mode is kept in the session scratchpad only.)
 27. **Star1/Star2 cutoffs inside exhaustive solves** (Ballard 1983; Hauk, Buro & Schaeffer 2004–06): rejected on arithmetic. Non-winning actions that reach an exhaustive solve trail by 0.26–1.75 pts at values ~0.6. With per-draw bound 1, a cutoff only fires after a fraction 1 − gap/(1 − v) ≥ 95.6% of the draws. That saves ≤ 4.4% of their 21% share (≤ ~0.6% overall) before the cost of coordinating the fork workers. A tighter per-draw bound costs about as much as V1 (item 5).
 28. **Blockwise zeta, re-timed on race d = 3** (round 6, where `set_state` is ~19%): +0.1% (1.275 vs 1.273 s, 6 interleaved reps), identical output. Still a tie.
-29. **(round 7) Batch size of the top-level Sequential Halving** (`RACE_BATCH` 2/4/8/16 items per worker, with the pool): no difference beyond run-to-run noise (±5%). Throughput at d = 3 flattens past 10 workers anyway (E-cores).
-30. **(round 7) Control variates at every level** (`RACE_CV=2`, i.e. also inside the inner races): same picks and time as top level only (aa5 vs ad5). Several controls at once (m′ = 1..5 by regression): 1.86–1.92× vs 1.84× for m′ = 3 alone, not worth it.
+29. **(round 7) Batch size of the top-level Sequential Halving** (`RACE_BATCH` 2/4/8/16 items per worker, with the pool): no difference beyond run-to-run noise (±5%). Fixed at 2 (`SH_BATCH`); the knob was removed. Throughput at d = 3 flattens past 10 workers anyway (E-cores).
+30. **(round 7) Control variates at every level** (`RACE_CV=2`, i.e. also inside the inner races): same picks and time as top level only (aa5 vs ad5). Removed (with the fixed-β knob `RACE_CVB`). Several controls at once (m′ = 1..5 by regression): 1.86–1.92× vs 1.84× for m′ = 3 alone, not worth it.
 31. **(round 7) EOC stopping** (`RACE_ADAPT=2`): ~30% less time than the z/ε rule at d = 3 but a little more regret (0.009 vs 0.000 pts/game); kept as an option, not the default.
 32. **(round 7) No inner re-score** (`RESCORE_IN=0`, light inner): fastest at d = 4 (3.85 s/game, regret −0.013) but the shown % is then ~0.25 pts optimistic (inner winner's curse). `RESCORE_IN=4` keeps it honest (≤ 0) for +0.7 s/game at d = 4.
 33. **(round 7) P(K, m + 5) shortlist inside inner d = 3 levels** (as the top level does): every inner race then computes the proxy for all ~219 keeps serially; a d = 4 solve got 1 sampling round in 10.6 s (vs 39 in 4.8 s). Far too expensive per sample; removed.
+34. **(round 7) Multifidelity control variate with an estimated mean** (approximate control variates, Gorodetsky et al. 2020). At d ≥ 3, besides each expensive sample v (an inner race) on draw s, the cheap value L = V1(K ∪ X_s) (the same hand with one discard left) was computed on r× as many draws (r = 8 at d = 3, 32 at d = 4, by the pool); v − α(L − mean of all L) with α, β from one pooled regression, and the noise of the L means added to the stopping test. Measured first (`cvdump`): corr(v, L) 0.91 at d = 3 and 0.88–0.91 at d = 4 (a d = 2 race as L: 0.90–0.92, 20× dearer); on paired differences 3.1× (d = 3) and 5.6× (d = 4) variance cut, vs 1.6× / 2.3× for the known-mean control. L costs 0.1–0.2 ms vs 3–5 ms (d = 3) and ~60 ms (d = 4) per sample. In play (`pmf5` vs `pil5`, `results/round7/o2_*`): **slower**, 1.74 vs 1.28 s/round at d = 3 and 5.06 vs 4.97 at d = 4, same regret (−0.005 / −0.001 pts). (Rechecked on an idle machine, interleaved: still slower at d = 3, 1.44 vs 1.10 s/round, but 6% faster at d = 4, 4.57 vs 4.88, with +0.018 pts/round regret; see section 13.) At d = 3 the cheap draws add ~25% per expensive sample and the pick is usually settled early anyway; at d = 4 solves run to the cap on near-ties (rivals within ε), where a smaller SE doesn't end the race. Removed.
 
 ---
 
@@ -530,9 +535,9 @@ Every step: prototype on an isolated replay first, require bitwise-equal values,
 
 ## 13. Round 7 (2026-12-15): combined time
 
-**Metric.** In play you follow a discard, then ask again with one discard fewer, and so on. **Combined time** = the sum of the solver's wall times over one round played by following its advice (d = 1 is exact and takes ~20 ms). **Accuracy** = regret per round in points of P(win): for every state the configs disagree on, all their picks are valued by one paired `evalK` run (shared draws, overlay's inner policy, CV; NEVAL 4096/2048/512 at d = 2/3/4), and regret = value(reference pick) − value(pick), summed over the round's states, averaged over rounds. The reference is the old setting at 20 s. Ranking configs doesn't depend on the reference (it's a common offset).
+**Metric.** In play you follow a discard, then ask again with one discard fewer, and so on. **Combined time** = the sum of the solver's wall times over one round played by following its advice (d = 1 is exact and takes ~20 ms). **Accuracy** = regret per round in points of P(win): for every state the configs disagree on, all their picks are valued by one paired `evalK` run (shared draws, the round-6 inner policy `3 8 16` with `RESCORE_IN=8`, CV; NEVAL 4096/2048/512 at d = 2/3/4), and regret = value(reference pick) − value(pick), summed over the round's states, averaged over rounds. The reference is the old setting at 20 s. Ranking configs doesn't depend on the reference (it's a common offset).
 
-**Harness** (`experiments/combined/`): `sim.py gen <cfg> <d> g0 g1 out` plays seeded Standard rounds (deck order from `random.Random(1000003 g + 17)`), calling `v2` exactly like the overlay; `bench.py run|eval|report` replays every recorded state (d ≥ 2) under other configs, evaluates, and prints the table. Data: `results/round7/` (40 rounds at d = 3: 50 solver states; 30 rounds at d = 4: 48 states; trajectories from the old 5 s setting).
+**Harness** (`experiments/combined/`): `bench.py gen <cfg> <d> g0 g1 out` plays seeded Standard rounds (deck order from `random.Random(1000003 g + 17)`), calling `v2` exactly like the overlay; `bench.py run|eval|report` replays every recorded state (d ≥ 2) under other configs, evaluates, and prints the table. Data: `results/round7/` (40 rounds at d = 3: 50 solver states; 30 rounds at d = 4: 48 states; trajectories from the old 5 s setting).
 
 **Results** (14 workers, M4 Pro, Standard):
 
@@ -561,7 +566,7 @@ Win rate following pil5: 142/160 (d = 3), 96/100 (d = 4).
 
 **What each piece does (all bit-identical to the old code when off; regress clean):**
 1. **Persistent worker pool** (`RACE_POOL`, default on): the top level used to fork 14 fresh workers for every batch, so every memo table (catP, suffix memo) started cold and was thrown away after ~2 samples. Now workers are forked once per solve and fed batches over pipes; jobs carry (K, m, seed, s), so every sample is the same as before (checked: identical output pool/fork/serial, with and without CV). Same 3 s on opening A: **6.6× more V1 calls at d = 2** (12k → 81k), 1.46× at d = 3. `evalK` uses it too.
-2. **Control variates** (`RACE_CV=1`): each sample of keep K on draw X also returns c = P(K ∪ X wins with m′ more cards), whose exact mean is P(K, m + m′) (one `P_see` per keep; under `COND` the means transform like the values). The value v − β(c − mean) keeps its expectation; β is one pooled within-keep fit, refitted after every batch; re-scoring uses the race's β (independent, so still unbiased). Measured variance cut on the **paired differences** that drive the race: **2.6–2.8× at d = 2, 1.85× at d = 3** (correlation 0.84 / 0.74); m′ = 3–4 best, m′ = 2 nearly as good. At d = 2 the control is an exact count by one edge scan (`cv_count`: single completing cards + distinct completing pairs; equal to `P_see` on every sample, `CVCHECK=1`), ~50× cheaper than `P_see`, which cost ~45% of a leaf sample. Net at d = 2: 3.1× fewer samples for the same SE.
+2. **Control variates** (`RACE_CV=1`): each sample of keep K on draw X also returns c = P(K ∪ X wins with m′ more cards), whose exact mean is P(K, m + m′) (one `P_see` per keep; under `COND` the means transform like the values). The value v − β(c − mean) keeps its expectation; β is one pooled within-keep fit, refitted after every batch; re-scoring uses the race's β (independent, so still unbiased). Measured variance cut on the **paired differences** that drive the race: **2.6–2.8× at d = 2, 1.85× at d = 3** (correlation 0.84 / 0.74); m′ = 3–4 best, m′ = 2 nearly as good. At d = 2 the control is an exact count by one edge scan (`cv_count`: single completing cards + distinct completing pairs; equal to `P_see` on every sample; now the `cvcheck` mode in the regression suite), ~50× cheaper than `P_see`, which cost ~45% of a leaf sample. Net at d = 2: 3.1× fewer samples for the same SE.
 3. **Adaptive stop** (`RACE_ADAPT=1`): after each batch, every rival is compared with the leader on paired differences; mean + z·SE < 0 drops it (while more than `RACE_TOPN` remain); the solve stops when each rival is either clearly worse or within ε = 0.1 pt (z = 2.5, ≥ 16 samples). Re-scoring then gets (1 − RACE_FRAC)/RACE_FRAC of the time actually used. Typical times: d = 2 0.07–0.3 s, d = 3 0.6–1.5 s; near-ties run to the cap. At d = 4 it mostly runs to the cap (near-ties everywhere), so there the gain is throughput: the light inner level `3 4 8` instead of `3 8 16` doubles samples per second and did not cost picks.
 
 **Bug hit and fixed (keep in mind):** a constant control (all c equal) leaves rounding noise of ~1e-27 in Σ(c − c̄)², and β = Sxy/Sxx then came out arbitrary (0.12–0.84), shifting values by several points (seen as a +1.8 pt bias when pool workers didn't know the top depth and returned c = 0). Fixed twice: the workers now get `CV_TOPD` before the fork, and β is set to 0 unless Sxx > 1e-12·n. **Always compare a variance-reduction change's values against the plain estimator on the same state.**
@@ -571,4 +576,40 @@ Win rate following pil5: 142/160 (d = 3), 96/100 (d = 4).
 2. d = 4 still spends ~4–5 s per round: (shortlist 8 at the top was tried: +0.085 pts/round, rejected) (a P(K, m + 5) shortlist inside the inner d = 3 level was tried: rejected, 9.33) try CV inside the d = 3 inner level with the edge-scan control.
 3. Other decks (Abandoned, Checkered, Painted, Plasma) under the new setting: untested in this round. Checkered's `P_see` is the generic DP (control at d ≥ 3 costs more there).
 4. Speculative work during the player's think time is not useful: the next state depends on the unknown draw and afterstates never repeat (7.3).
+5. Timing caveat: compare configs only interleaved on the same states (`bench.py runmany`) and on an idle machine. The busy-machine numbers of this round were 10–15% slower and flipped the multifidelity verdict at d = 4.
+6. What bounds d = 4 now is near-ties, not variance: the multifidelity control (9, item 34) cut the SE further and saved nothing. The levers left are the indifference zone (a larger ε at d = 4, with its regret measured on ≥ 100 rounds) and a fully sequential paired procedure with a proper error guarantee (Kim–Nelson style) in place of the z/ε rule.
+
+**Recheck on an idle machine (2026-12-15).** Earlier round-7 timings ran while the machine was also in use (and a Docker VM was up). Rechecked with only the game, Steam and Claude open; every comparison interleaved (variants rotate within each repetition), so drift hits all alike.
+
+*Throughput of the settings in the tool* (V1 leaf evaluations per second over a 3 s budgeted solve, overlay settings, opening A at d = 2/3 and a recorded d = 4 state; median of 5, run-to-run spread 3–5%; relative to the overlay setting = 1.00; base 41k / 31k / 30k V1/s):
+
+| Switched off / changed | d = 2 | d = 3 | d = 4 | Verdict |
+|---|---|---|---|---|
+| worker pool (`RACE_POOL=0`) | 0.06 | 0.50 | 0.90 | keep: 16× at d = 2 (6.6× measured on the busy machine) |
+| `THREADS` 10 / 12 (vs 14) | 0.94 / 0.98 | 0.90 / 0.95 | 0.85 / 0.93 | keep 14: the E-cores do add 6–18% now (item 19's "flattens past 10" was a busy-machine artefact) |
+| leaf contexts (`RACE_INC=0`) | 0.98 | 0.91 | 0.91 | keep |
+| lazy proxy (`LAZYPROXY=0`) | 0.99 | 0.50 | 0.50 | keep (it pays inside every inner race) |
+| suffix memo (`SUFCUT=0`) | 0.99 | 1.03 | 1.02 | no gain in racing (it was an exact-solve speedup); longer test below |
+| specialised DP (`NODP1=1`) | 0.70 | 0.66 | 0.66 | keep |
+| control variates (`RACE_CV` unset) | 1.05 | 1.04 | 0.98 | keep: costs ≤ 5% throughput for a 2–3× variance cut |
+
+Follow-ups, 8–10 interleaved repetitions at d = 3 / d = 4: `SUFCUT=0` 1.018 ± 0.010 / 1.031 ± 0.005; 16 workers on the 14 cores 1.029 / 1.051; `SUFCUT=0` with 14 / 16 / 18 / 20 workers 1.028 / 1.068 / **1.073** / 1.068 (d = 3) and 1.033 / 1.081 / **1.113** / 1.123 (d = 4). Neither knob changes any value: the suffix memo is exact, and samples don't depend on `THREADS`. Workers wait at every batch boundary, and a few extra processes fill those gaps. **End to end it buys nothing** (`pilst5` = overlay setting + `SUFCUT=0 THREADS=18`, interleaved with `pil5` on the same states, `results/round7/o4_*`): d = 3 −0.003 ± 0.042 s/state, d = 4 +0.07 ± 0.06, same picks. The adaptive stop at d = 3 is limited by near-ties and per-solve fixed costs, and d = 4 runs to the cap. The overlay keeps 14 workers and the suffix memo.
+
+*Combined time, interleaved* (`bench.py runmany`, `results/round7/o3_*`; d = 3: the first 64 rounds of `t2_d3`, 104 states; d = 4: the first 70 rounds of `t2_d4` for `pil5`/`pmf5`/`pie5`, 35 rounds for the rest; regret vs `pil5`'s picks, paired evalK as before):
+
+| Config | d = 3: s/round | regret (pts/round) | d = 4: s/round | regret |
+|---|---|---|---|---|
+| **`pil5` (overlay setting)** | **1.10** (1.28 on the busy machine) | 0 | **4.88** (4.97) | 0 |
+| heavier inner `3 8 16` (`pad5`) | 1.86 | +0.001 | 5.30 | +0.094 |
+| no control variates (`pilnocv5`) | 1.78 | −0.003 | 5.52 | +0.064 |
+| no adaptive stop (`pilnoad5`) | 6.06 | −0.019 | 8.72 | +0.005 |
+| EOC stop (`pilec5`) | 0.77 | +0.034 | 4.32 | +0.044 |
+| shortlist 8 (`pis8_5`) | 0.89 | +0.017 | 4.84 | +0.090 |
+| ε = 0.003 (`pie5`) | 0.84 | +0.037 | 4.56 | **0.000** (139/139 same picks) |
+| multifidelity (`pmf5`, 9.34) | 1.44 | −0.007 | 4.57 | +0.018 (5 differing picks) |
+
+Every piece of the overlay setting holds up: dropping any one costs time (1.6–5.5× at d = 3) or picks (d = 4). The idle machine reversed one verdict in part: multifidelity is now 6% *faster* at d = 4 (−0.21 ± 0.10 s per d = 4 state) but still slower at d = 3 and slightly worse in picks, so it stays out. ε = 0.003 is free at d = 4 (identical picks, −6.5%) but costs picks in 3-discard rounds; most of its d = 4 saving comes from the d = 3 states that follow, which the overlay can't tell apart from 3-discard openings.
+
+
+**Cleanup (end of round 7).** Removed from `v2.c`: the rejected knobs `RACE_BATCH` (fixed at 2), `RACE_CV=2` and `RACE_CVB`, `RACE_DYN` with its static work assignment, the `cvdump` mode and `LAST_X` (data for 9.30/9.34; recoverable from commit ad20471), the multifidelity prototype (9.34), and a dead variable in `RACE_DUMP`. `CVCHECK` became the `cvcheck` mode, which is now in the regression suite together with control variates through the pool (checked equal to per-batch forks and to 7 threads) and `evalK`. Bugs fixed: `race` printed the previous opening's `se`/`raw`/`nrs` when a race had a single candidate; `evalK` wrote past its buffers for `NEVAL` > 65,536 (now clamped); the overlay showed random advice when it couldn't find `v2` (it now says the solver is missing); `experiments/combined/sim.py`'s `prod` config still had the round-6 settings. Elsewhere: Python tests moved to `tests/` (pinned Erratic group orders instead of an always-true assertion); unused helpers `hypergraph.edge_str` and `symmetry.describe` removed; the round-4d instrumented copy and its data moved to `archive/round4d/`. All earlier golden outputs are unchanged.
 

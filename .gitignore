@@ -5,7 +5,7 @@ __pycache__/
 # build products (rebuild from v2.c)
 /v2
 archive/v2_pre_refactor_bin
-experiments/v2_exp
+archive/round4d/v2_exp
 *.dSYM/
 # overlay build product (rebuild with overlay/build.sh)
 /overlay/BalatroOverlay.app

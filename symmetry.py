@@ -14,10 +14,8 @@ import hypergraph as hg
 def incidence_graph(p, edges):
     T = len(p.types)
     colors = [100 + c for c in p.counts]          # types: coloured by copy count
+    colors += [1] * len(edges)                    # one node per edge
     links = []
-    for ei, e in enumerate(edges):
-        ev = T + ei
-        colors.append(1)
     nxt = T + len(edges)
     for ei, e in enumerate(edges):
         ev = T + ei
@@ -110,10 +108,3 @@ def burnside(p, elems, h):
     tot = sum(fixed_hands(p, g, h) for g in elems)
     assert tot % len(elems) == 0
     return tot // len(elems)
-
-
-def describe(p, perm):
-    """Human-readable non-trivial cycles of a type permutation."""
-    from rules import card_str
-    return " ".join("(" + " ".join(card_str(p.types[i]) for i in c) + ")"
-                    for c in cycles(perm) if len(c) > 1)

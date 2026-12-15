@@ -5,7 +5,7 @@ import pickle
 from collections import Counter
 from itertools import combinations
 
-from rules import Problem, card_str
+from rules import Problem
 
 CACHE = os.path.join(os.path.dirname(__file__), "cache")
 
@@ -77,7 +77,3 @@ def classify(p: Problem, edges):
     """Count minimal edges by the Balatro hand type they score as."""
     from rules import evaluate
     return Counter(evaluate([p.types[i] for i in e])[0] for e in edges)
-
-
-def edge_str(p, e):
-    return " ".join(card_str(p.types[i]) for i in e)

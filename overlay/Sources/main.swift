@@ -53,8 +53,8 @@ func makeSolver(_ opts: Options) -> Solver {
     let bundle = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()   // .app
     guard let dir = opts.solverDir ?? V2Solver.findRepo(near: bundle) else {
-        print("v2 solver not found (pass --solver-dir <repo>); using random picks")
-        return RandomSolver()
+        print("v2 solver not found (pass --solver-dir <repo>)")
+        return UnavailableSolver(note: "Solver not found: pass --solver-dir <repo>")
     }
     return V2Solver(dir: dir, budget: opts.budget, topN: opts.options)
 }
